@@ -269,6 +269,23 @@ export default function StatusPage() {
         </Alert>
       )}
 
+      {statusData?.waiting_for_agents && statusData.waiting_for_agents.length > 0 && (
+        <Alert role="note" className="mb-8">
+          <AlertDescription>
+            {statusData.waiting_for_agents.length}{' '}
+            {statusData.waiting_for_agents.length === 1 ? 'source' : 'sources'} will rebuild when their
+            agent is back online:
+            <ul className="mt-2 list-disc pl-5">
+              {statusData.waiting_for_agents.map((source) => (
+                <li key={source.source_id}>
+                  {source.source_name} (agent {source.agent_name ?? source.agent_id ?? 'unknown'})
+                </li>
+              ))}
+            </ul>
+          </AlertDescription>
+        </Alert>
+      )}
+
       {/* System status — compact summary */}
       <div
         className="flex flex-wrap items-center gap-x-5 gap-y-2 mb-8 text-sm animate-fade-in-up animate-initial"

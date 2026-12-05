@@ -5,14 +5,19 @@ import { render, screen } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { describe, expect, it, vi } from 'vitest'
 import StatusPage from './StatusPage'
-import type { SourceStatus } from '@/types/api'
+import type { SourceStatus, WaitingForAgentSource } from '@/types/api'
 
 let mockSources: SourceStatus[] = []
 let mockLegacyMode = false
 let mockIndexEmpty = false
+let mockWaiting: WaitingForAgentSource[] = []
 vi.mock('@/hooks/useApi', () => ({
   useHealth: () => ({ data: undefined, isLoading: false, error: null }),
-  useStatus: () => ({ data: { sources: mockSources, legacy_mode: mockLegacyMode, index_empty_without_rebuild: mockIndexEmpty }, isLoading: false, error: null }),
+  useStatus: () => ({
+    data: { sources: mockSources, legacy_mode: mockLegacyMode, index_empty_without_rebuild: mockIndexEmpty, waiting_for_agents: mockWaiting },
+    isLoading: false,
+    error: null,
+  }),
 }))
 
 const base = {
@@ -89,3 +94,33 @@ describe('StatusPage empty index note', () => {
     expect(screen.queryByText(/search index is empty/i)).not.toBeInTheDocument()
   })
 })
+
+describe('StatusPage waiting for agents note', () => {
+  it('lists the sources that rebuild once their agent is back online', () => {
+    mockSources = []
+    mockLegacyMode = false
+    mockIndexEmpty = false
+    mockWaiting = [
+      { source_id: 'photos', source_name: 'Photos', agent_id: 'a1', agent_name: 'nas-box' },
+      { source_id: 'music', source_name: 'Music', agent_id: 'a2', agent_name: 'laptop' },
+    ]
+    renderStatus()
+    const note = screen.getByRole('note')
+    expect(note).toHaveTextContent('2 sources will rebuild when their agent is back online')
+    expect(note).toHaveTextContent('Photos (agent nas-box)')
+    expect(note).toHaveTextContent('Music (agent laptop)')
+  })
+
+  it('uses the singular for one source', () => {
+    mockWaiting = [{ source_id: 'photos', source_name: 'Photos', agent_id: 'a1', agent_name: 'nas-box' }]
+    renderStatus()
+    expect(screen.getByRole('note')).toHaveTextContent('1 source will rebuild when their agent is back online')
+  })
+
+  it('hides the note when no source is waiting', () => {
+    mockWaiting = []
+    renderStatus()
+    expect(screen.queryByText(/will rebuild when their agent/)).not.toBeInTheDocument()
+  })
+})
+

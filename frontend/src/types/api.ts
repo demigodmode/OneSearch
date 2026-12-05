@@ -318,17 +318,26 @@ export interface HealthResponse {
  * Progress of an automatic search index rebuild, from /api/index-rebuild
  */
 export interface IndexRebuildStatus {
-  state: 'idle' | 'running'
+  state: 'idle' | 'running' | 'waiting_for_agents'
   total_sources: number
   completed_sources: number
   waiting_sources: number
   started_at: string | null
 }
 
+/** A source a rebuild is holding until its agent is back online (admin Status page) */
+export interface WaitingForAgentSource {
+  source_id: string
+  source_name: string
+  agent_id: string | null
+  agent_name: string | null
+}
+
 export interface StatusResponse {
   sources: SourceStatus[]
   legacy_mode?: boolean
   index_empty_without_rebuild?: boolean
+  waiting_for_agents?: WaitingForAgentSource[]
 }
 
 // ============================================================================

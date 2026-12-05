@@ -22,7 +22,9 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from ..config import settings
 from ..models import Agent, AgentJob, AppSetting, IndexedFile, Source
+from .agent_auth import effective_agent_status
 from .agent_jobs import AgentJobService
+from .app_settings import AppSettingsService
 from .scan_dispatcher import AgentUnavailableError, RemoteAgentsDisabledError, ScanDispatcher
 from .scheduler import get_source_lock
 
@@ -86,6 +88,18 @@ async def index_empty_without_rebuild(db: Session, search_service) -> bool:
     return index_is_empty(health) and has_indexed_files(db)
 
 
+def _only_waiting_on_offline_agents(db: Session, state: dict[str, Any]) -> bool:
+    """Nothing left to dispatch, and no waiting source's agent is online to work its job."""
+    if state["pending"] or not state["waiting"]:
+        return False
+    remote_enabled = AppSettingsService(db).get_settings().remote_agents_enabled
+    for entry in state["waiting"]:
+        agent = db.get(Agent, entry["agent_id"]) if entry["agent_id"] else None
+        if effective_agent_status(agent, remote_agents_enabled=remote_enabled) == "online":
+            return False
+    return True
+
+
 def rebuild_status(db: Session) -> dict[str, Any]:
     """What the UI needs to show a banner while the index is being rebuilt."""
     state = _load_state(db)
@@ -94,12 +108,32 @@ def rebuild_status(db: Session) -> dict[str, Any]:
     total = int(state.get("total", len(state["pending"]) + len(state["waiting"])))
     waiting = len(state["waiting"])
     return {
-        "state": "running",
+        "state": "waiting_for_agents" if _only_waiting_on_offline_agents(db, state) else "running",
         "total_sources": total,
         "completed_sources": max(0, total - len(state["pending"]) - waiting),
         "waiting_sources": waiting,
         "started_at": state.get("started_at"),
     }
+
+
+def sources_waiting_for_agents(db: Session) -> list[dict[str, Any]]:
+    """For the admin Status page: the sources a rebuild is holding until their agent is back."""
+    state = _load_state(db)
+    if state is None or not _only_waiting_on_offline_agents(db, state):
+        return []
+    waiting = []
+    for entry in state["waiting"]:
+        source = db.get(Source, entry["source_id"])
+        if source is None:
+            continue
+        agent = db.get(Agent, entry["agent_id"]) if entry["agent_id"] else None
+        waiting.append({
+            "source_id": source.id,
+            "source_name": source.name,
+            "agent_id": entry["agent_id"],
+            "agent_name": agent.name if agent else None,
+        })
+    return waiting
 
 
 class IndexRebuildService:
