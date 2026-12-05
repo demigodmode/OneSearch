@@ -8,6 +8,9 @@ import { useHealth, useStatus } from '@/hooks/useApi'
 import { clearStaleFailed, queryKeys } from '@/lib/api'
 import type { SourceStatus, FailedFile } from '@/types/api'
 import { cn, formatRelativeTime } from '@/lib/utils'
+import { Alert, AlertDescription } from '@/components/ui/alert'
+
+const MIGRATION_GUIDE_URL = 'https://onesearch.readthedocs.io/en/latest/getting-started/migrate-to-managed-meilisearch/'
 
 // Format date for display
 function formatDate(isoString: string | null | undefined): string {
@@ -244,6 +247,18 @@ export default function StatusPage() {
           System health and indexing metrics
         </p>
       </div>
+
+      {statusData?.legacy_mode && (
+        <Alert role="note" className="mb-8">
+          <AlertDescription>
+            Legacy mode is deprecated and will be removed in OneSearch 2.0.0. Moving to managed
+            Meilisearch takes a few steps, see the{' '}
+            <a href={MIGRATION_GUIDE_URL} target="_blank" rel="noopener noreferrer" className="underline">
+              migration guide
+            </a>.
+          </AlertDescription>
+        </Alert>
+      )}
 
       {/* System status — compact summary */}
       <div

@@ -109,9 +109,9 @@ docker compose logs -f onesearch
 
 Open http://localhost:8000 in your browser. You should see the OneSearch search page.
 
-### Advanced: legacy external Meilisearch mode
+### Advanced: legacy external Meilisearch mode (deprecated)
 
-The default compose file runs managed Meilisearch inside the OneSearch container. External Meilisearch is still supported for existing installs, Kubernetes-style deployments, or users who want to manage the search engine separately.
+Legacy mode is deprecated as of 1.9.0 and will be removed in OneSearch 2.0.0. New installs should use the default compose file, which runs managed Meilisearch inside the OneSearch container. Existing installs can keep using legacy mode until 2.0.0.
 
 To use the old two-container setup, download the legacy compose file:
 
@@ -125,7 +125,9 @@ Then start with:
 docker compose -f docker-compose.legacy.yml up -d
 ```
 
-External-mode users manage the Meilisearch version and index compatibility themselves. If you're switching an existing two-container install to the default managed setup, read [Migrating to managed Meilisearch](migrate-to-managed-meilisearch.md) first and plan to run a full reindex.
+Upgrading the Meilisearch in this setup to v1.59 is optional for now. It happens when you replace your compose file with the 1.9.0 version, which moves Meilisearch to v1.59 and upgrades your existing index in place on first start. You manage the Meilisearch version yourself until you move.
+
+Before 2.0.0, read [Migrating to managed Meilisearch](migrate-to-managed-meilisearch.md) and plan to run a full reindex.
 
 ---
 

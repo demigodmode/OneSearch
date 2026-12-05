@@ -117,7 +117,7 @@ New installs use a single OneSearch container with managed Meilisearch. Existing
 
 If you want to migrate, back up your compose/env files, keep the OneSearch data volume mounted at `/app/data`, add the managed index volume at `/app/meili_data`, and run a full reindex for each source after startup.
 
-If you want to stay on the two-container setup, use `docker-compose.legacy.yml`. That mode is still supported for existing installs and advanced deployments, but you manage Meilisearch version compatibility yourself.
+If you want to stay on the two-container setup, use `docker-compose.legacy.yml`. That mode is deprecated as of 1.9.0 and will be removed in 2.0.0. Until then it's still supported for existing installs and advanced deployments, but you manage Meilisearch version compatibility yourself.
 
 The search index is derived from your configured sources, so it can be rebuilt if needed. The source files and OneSearch database are the important data to preserve. For the step-by-step flow, see [Migrating to managed Meilisearch](migrate-to-managed-meilisearch.md).
 
