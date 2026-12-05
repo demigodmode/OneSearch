@@ -54,6 +54,9 @@ class Settings(BaseSettings):
     # Source path restrictions (comma-separated allowed parent dirs)
     allowed_source_paths: str = "/data"
 
+    # Rebuild every source at startup when the search index comes back empty
+    index_auto_rebuild: bool = True
+
     # Scheduler settings
     scheduler_enabled: bool = True
     schedule_timezone: str = "UTC"

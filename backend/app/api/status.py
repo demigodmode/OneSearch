@@ -15,11 +15,20 @@ from ..db.database import get_db
 from ..models import User
 from ..services.indexer import IndexingService
 from ..services.search import SearchService, meili_service
-from .auth import require_admin
+from ..services.index_rebuild import rebuild_status
+from .auth import require_admin, require_signed_in
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api", tags=["status"])
+
+
+@router.get("/index-rebuild")
+async def get_index_rebuild(
+    db: Session = Depends(get_db), current_user: User = Depends(require_signed_in)
+):
+    """Whether the search index is being rebuilt. Read by every signed-in user for the banner."""
+    return rebuild_status(db)
 
 
 @router.get("/status")
