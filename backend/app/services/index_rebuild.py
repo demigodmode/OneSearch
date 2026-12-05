@@ -63,6 +63,26 @@ def _save_state(db: Session, state: dict[str, Any] | None) -> None:
     db.commit()
 
 
+def has_indexed_files(db: Session) -> bool:
+    count = db.scalar(select(func.count()).select_from(IndexedFile).where(IndexedFile.status == "success"))
+    return bool(count)
+
+
+def index_is_empty(health: dict[str, Any]) -> bool:
+    return health.get("document_count", 0) == 0 and not health.get("is_indexing", False)
+
+
+def index_empty_without_rebuild(db: Session, search_service) -> bool:
+    """For the admin Status page: the index is empty and nothing will rebuild it."""
+    if settings.index_auto_rebuild:
+        return False
+    health = search_service.health_check()
+    # without an index set up the counts are zeros, which doesn't mean empty
+    if health.get("status") != "available" or search_service.index is None:
+        return False
+    return index_is_empty(health) and has_indexed_files(db)
+
+
 def rebuild_status(db: Session) -> dict[str, Any]:
     """What the UI needs to show a banner while the index is being rebuilt."""
     state = _load_state(db)
@@ -110,7 +130,7 @@ class IndexRebuildService:
 
             state = _load_state(db)
             if state is None:
-                if not self._index_is_empty(health) or not self._has_indexed_files(db):
+                if not index_is_empty(health) or not has_indexed_files(db):
                     return False
                 source_ids = list(db.scalars(select(Source.id).order_by(Source.created_at)))
                 if not source_ids:
@@ -140,10 +160,6 @@ class IndexRebuildService:
         finally:
             db.close()
 
-    def _has_indexed_files(self, db: Session) -> bool:
-        count = db.scalar(select(func.count()).select_from(IndexedFile).where(IndexedFile.status == "success"))
-        return bool(count)
-
     def _wait_for_index(self) -> dict[str, Any] | None:
         """Health once Meilisearch is reachable and no in-place upgrade is running, or None."""
         deadline = time.monotonic() + self._wait_seconds
@@ -159,9 +175,6 @@ class IndexRebuildService:
             if time.monotonic() >= deadline:
                 return None
             time.sleep(self._poll_seconds)
-
-    def _index_is_empty(self, health: dict[str, Any]) -> bool:
-        return health.get("document_count", 0) == 0 and not health.get("is_indexing", False)
 
     def _upgrade_running(self) -> bool:
         # During an in-place upgrade the index can look empty for a moment.

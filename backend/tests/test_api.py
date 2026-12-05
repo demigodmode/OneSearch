@@ -1210,6 +1210,78 @@ class TestStatusEndpoint:
         assert response.status_code == 200
         assert response.json()["legacy_mode"] is False
 
+    @staticmethod
+    def _fake_meili(monkeypatch, documents=0, reachable=True):
+        class FakeMeili:
+            index = object()
+
+            def health_check(self):
+                if not reachable:
+                    return {"status": "error", "error": "Meilisearch health check failed"}
+                return {"status": "available", "document_count": documents, "is_indexing": False}
+
+        monkeypatch.setattr("app.api.status.meili_service", FakeMeili())
+
+    def test_empty_index_with_rebuild_off_is_flagged(self, client, db_session, sample_source, monkeypatch):
+        monkeypatch.setattr(settings, "index_auto_rebuild", False)
+        db_session.add(IndexedFile(source_id=sample_source.id, path="/a.txt", status="success"))
+        db_session.commit()
+        self._fake_meili(monkeypatch, documents=0)
+
+        response = client.get("/api/status")
+
+        assert response.status_code == 200
+        assert response.json()["index_empty_without_rebuild"] is True
+
+    def test_empty_index_is_not_flagged_when_rebuild_is_on(self, client, db_session, sample_source, monkeypatch):
+        monkeypatch.setattr(settings, "index_auto_rebuild", True)
+        db_session.add(IndexedFile(source_id=sample_source.id, path="/a.txt", status="success"))
+        db_session.commit()
+        self._fake_meili(monkeypatch, documents=0)
+
+        response = client.get("/api/status")
+
+        assert response.json()["index_empty_without_rebuild"] is False
+
+    def test_index_with_documents_is_not_flagged(self, client, db_session, sample_source, monkeypatch):
+        monkeypatch.setattr(settings, "index_auto_rebuild", False)
+        db_session.add(IndexedFile(source_id=sample_source.id, path="/a.txt", status="success"))
+        db_session.commit()
+        self._fake_meili(monkeypatch, documents=42)
+
+        response = client.get("/api/status")
+
+        assert response.json()["index_empty_without_rebuild"] is False
+
+    def test_empty_index_with_no_indexed_files_is_not_flagged(self, client, sample_source, monkeypatch):
+        monkeypatch.setattr(settings, "index_auto_rebuild", False)
+        self._fake_meili(monkeypatch, documents=0)
+
+        response = client.get("/api/status")
+
+        assert response.json()["index_empty_without_rebuild"] is False
+
+    def test_empty_index_with_only_failed_files_is_not_flagged(self, client, db_session, sample_source, monkeypatch):
+        monkeypatch.setattr(settings, "index_auto_rebuild", False)
+        db_session.add(IndexedFile(source_id=sample_source.id, path="/a.txt", status="failed"))
+        db_session.commit()
+        self._fake_meili(monkeypatch, documents=0)
+
+        response = client.get("/api/status")
+
+        assert response.json()["index_empty_without_rebuild"] is False
+
+    def test_unreachable_meilisearch_is_not_flagged(self, client, db_session, sample_source, monkeypatch):
+        monkeypatch.setattr(settings, "index_auto_rebuild", False)
+        db_session.add(IndexedFile(source_id=sample_source.id, path="/a.txt", status="success"))
+        db_session.commit()
+        self._fake_meili(monkeypatch, reachable=False)
+
+        response = client.get("/api/status")
+
+        assert response.status_code == 200
+        assert response.json()["index_empty_without_rebuild"] is False
+
     def test_get_source_status_success(self, client, sample_source):
         """Test getting status for specific source"""
         response = client.get(f"/api/status/{sample_source.id}")
