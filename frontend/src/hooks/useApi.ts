@@ -67,7 +67,7 @@ export function useStatus() {
   return useQuery({
     queryKey: queryKeys.status,
     queryFn: getStatus,
-    refetchInterval: 30000,
+    refetchInterval: (query) => (query.state.data?.sources.some((s) => s.indexing) ? 3000 : 30000),
     staleTime: 10000,
   })
 }

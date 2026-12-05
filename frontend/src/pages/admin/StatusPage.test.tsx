@@ -124,3 +124,17 @@ describe('StatusPage waiting for agents note', () => {
   })
 })
 
+
+describe('StatusPage indexing badge', () => {
+  it('marks a source whose scan or reindex is running', () => {
+    mockSources = [{ ...base, source_id: 'docs', indexing: true }]
+    renderStatus()
+    expect(screen.getByText('Indexing')).toBeInTheDocument()
+  })
+
+  it('does not mark a source that is idle', () => {
+    mockSources = [{ ...base, source_id: 'docs', indexing: false }]
+    renderStatus()
+    expect(screen.queryByText('Indexing')).not.toBeInTheDocument()
+  })
+})

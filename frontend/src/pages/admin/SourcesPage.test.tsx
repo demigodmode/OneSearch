@@ -8,6 +8,7 @@ const testPath = vi.fn()
 let mutationPending = false
 let mockSources: Source[] = []
 let mockBatchPage: SourceBatchPage = { batches: [], next_cursor: null }
+let mockStatusSources: { source_id: string; indexing?: boolean }[] | null = null
 let localRootsState: { data: { browse_available: boolean; roots: { root_id: string; path: string; label: string }[] } | undefined; isLoading: boolean; isError: boolean; refetch: () => void } =
   { data: { browse_available: false, roots: [] }, isLoading: false, isError: false, refetch: vi.fn() }
 const browseLocalDirectory = vi.fn()
@@ -35,6 +36,7 @@ vi.mock('@/hooks/useApi', async () => {
     useUpdateSource: () => ({ mutate: vi.fn(), isPending: false }),
     useDeleteSource: () => ({ mutate: deleteMutate, isPending: false }),
     useReindexSource: () => ({ mutate: reindexMutate, isPending: false }),
+    useStatus: () => ({ data: mockStatusSources ? { sources: mockStatusSources } : undefined }),
     useLocalSourceRoots: () => localRootsState,
   }
 })
@@ -481,5 +483,58 @@ describe('SourcesPage action errors', () => {
     act(() => deleteMutate.mock.calls[0][1].onError(new ApiError(message, 502, message)))
     expect(screen.getByText('Delete Source')).toBeInTheDocument()
     expect(screen.getByRole('alert')).toHaveTextContent(message)
+  })
+})
+
+describe('SourcesPage reindex runs in the background', () => {
+  const localSource = {
+    id: 'docs',
+    name: 'Docs',
+    root_path: '/data/docs',
+    location_type: 'local',
+    created_at: '',
+    updated_at: '',
+  } as Source
+
+  beforeEach(() => {
+    mockSources = [localSource]
+    mockStatusSources = null
+    reindexMutate.mockReset()
+  })
+
+  it('closes the full reindex dialog on a 202 and says it started', () => {
+    render(<SourcesPage />)
+    fireEvent.click(screen.getByRole('button', { name: 'Full reindex Docs' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Full reindex' }))
+    act(() => reindexMutate.mock.calls[0][1].onSuccess({ message: "Reindex started for source 'docs'", status: 'running', full: true }))
+
+    expect(screen.queryByText('Full reindex source?')).not.toBeInTheDocument()
+    expect(screen.getByText('Reindex started for Docs. Progress shows on the Status page.')).toBeInTheDocument()
+  })
+
+  it('says it started after a plain reindex too', () => {
+    render(<SourcesPage />)
+    fireEvent.click(screen.getByRole('button', { name: 'Reindex Docs' }))
+    act(() => reindexMutate.mock.calls[0][1].onSuccess({ message: "Reindex started for source 'docs'", status: 'running', full: false }))
+
+    expect(screen.getByText('Reindex started for Docs. Progress shows on the Status page.')).toBeInTheDocument()
+  })
+
+  it('keeps the full reindex dialog open with the message when the source is already indexing', () => {
+    render(<SourcesPage />)
+    fireEvent.click(screen.getByRole('button', { name: 'Full reindex Docs' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Full reindex' }))
+    act(() => reindexMutate.mock.calls[0][1].onError(new ApiError("Indexing already in progress for source 'docs'", 409, undefined)))
+
+    expect(screen.getByText('Full reindex source?')).toBeInTheDocument()
+    expect(within(screen.getByRole('dialog')).getByText("Indexing already in progress for source 'docs'")).toBeInTheDocument()
+  })
+
+  it('spins the reindex button while the server reports the source as indexing', () => {
+    mockStatusSources = [{ source_id: 'docs', indexing: true }]
+    render(<SourcesPage />)
+
+    expect(screen.getByRole('button', { name: 'Reindex Docs' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Reindex Docs' }).querySelector('.animate-spin')).not.toBeNull()
   })
 })

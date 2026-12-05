@@ -3,7 +3,7 @@
 
 import { useRef, useState } from 'react'
 import { Database, Plus, FolderOpen, RefreshCw, Pencil, Trash2, Loader2, AlertCircle, Clock, CheckCircle, Link2 } from 'lucide-react'
-import { useSources, useCreateSource, useUpdateSource, useDeleteSource, useReindexSource, useTestSourcePath, useAppSettings, useAgents, useSourceBatches } from '@/hooks/useApi'
+import { useSources, useCreateSource, useUpdateSource, useDeleteSource, useReindexSource, useTestSourcePath, useAppSettings, useAgents, useSourceBatches, useStatus } from '@/hooks/useApi'
 import type { Agent, ProcessingMode, Source, SourceCreate, SourceUpdate, SourcePathTestResponse } from '@/types/api'
 import { RemotePathPicker } from '@/components/agents/RemotePathPicker'
 import { LocalFolderPicker } from '@/components/LocalFolderPicker'
@@ -420,6 +420,7 @@ export default function SourcesPage() {
   const [fullReindexSource, setFullReindexSource] = useState<Source | null>(null)
   const [reindexingId, setReindexingId] = useState<string | null>(null)
   const [reindexError, setReindexError] = useState<string | null>(null)
+  const [reindexNotice, setReindexNotice] = useState<string | null>(null)
   const [fullReindexError, setFullReindexError] = useState<string | null>(null)
   const [deleteError, setDeleteError] = useState<string | null>(null)
 
@@ -464,6 +465,10 @@ export default function SourcesPage() {
   const updateMutation = useUpdateSource()
   const deleteMutation = useDeleteSource()
   const reindexMutation = useReindexSource()
+  // Sources a scan or reindex is running for right now, from the status poll
+  const { data: indexingStatus } = useStatus()
+  const indexingIds = new Set(indexingStatus?.sources.filter((s) => s.indexing).map((s) => s.source_id))
+  const isBusy = (id: string) => reindexingId === id || indexingIds.has(id)
 
   const handleCreate = (data: SourceCreate) => {
     createMutation.mutate(data, {
@@ -498,10 +503,17 @@ export default function SourcesPage() {
     })
   }
 
-  const handleReindex = (id: string) => {
+  // The API answers 202 once the reindex is queued, so this only says it started.
+  const startedNotice = (name: string) => `Reindex started for ${name}. Progress shows on the Status page.`
+
+  const handleReindex = (source: Source) => {
     setReindexError(null)
-    setReindexingId(id)
-    reindexMutation.mutate({ id }, {
+    setReindexNotice(null)
+    setReindexingId(source.id)
+    reindexMutation.mutate({ id: source.id }, {
+      onSuccess: () => {
+        setReindexNotice(startedNotice(source.name))
+      },
       onError: (error) => {
         setReindexError(actionErrorMessage(error, 'Could not start the reindex.'))
       },
@@ -514,9 +526,11 @@ export default function SourcesPage() {
   const handleFullReindex = () => {
     if (!fullReindexSource) return
     setFullReindexError(null)
+    setReindexNotice(null)
     setReindexingId(fullReindexSource.id)
     reindexMutation.mutate({ id: fullReindexSource.id, full: true }, {
       onSuccess: () => {
+        setReindexNotice(startedNotice(fullReindexSource.name))
         setFullReindexSource(null)
       },
       onError: (error) => {
@@ -587,6 +601,13 @@ export default function SourcesPage() {
         <Alert variant="destructive" className="mb-6">
           <AlertCircle className="h-4 w-4" />
           <AlertDescription>{reindexError}</AlertDescription>
+        </Alert>
+      )}
+
+      {reindexNotice && (
+        <Alert className="mb-6">
+          <CheckCircle className="h-4 w-4" />
+          <AlertDescription>{reindexNotice}</AlertDescription>
         </Alert>
       )}
 
@@ -665,23 +686,23 @@ export default function SourcesPage() {
                       <button
                         className={cn(
                           "min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg transition-all active:scale-95 disabled:active:scale-100",
-                          reindexingId === source.id
+                          isBusy(source.id)
                             ? "text-brand bg-brand/10"
                             : "text-muted-foreground hover:text-brand hover:bg-brand/10"
                         )}
                         title="Scan this source for new, changed, or removed files."
                         aria-label={`Reindex ${source.name}`}
-                        onClick={() => handleReindex(source.id)}
-                        disabled={reindexingId === source.id}
+                        onClick={() => handleReindex(source)}
+                        disabled={isBusy(source.id)}
                       >
-                        <RefreshCw className={cn("h-4 w-4 transition-transform", reindexingId === source.id && "animate-spin")} />
+                        <RefreshCw className={cn("h-4 w-4 transition-transform", isBusy(source.id) && "animate-spin")} />
                       </button>
                       <button
                         className="min-h-[44px] min-w-[44px] flex items-center justify-center text-muted-foreground hover:text-brand hover:bg-brand/10 rounded-lg transition-all active:scale-95 disabled:opacity-50 disabled:active:scale-100"
                         title="Clear this source from the index and rebuild every matching file from scratch."
                         aria-label={`Full reindex ${source.name}`}
                         onClick={() => { setFullReindexError(null); setFullReindexSource(source) }}
-                        disabled={reindexingId === source.id}
+                        disabled={isBusy(source.id)}
                       >
                         <Database className="h-4 w-4" />
                       </button>
