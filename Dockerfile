@@ -47,7 +47,7 @@ RUN uv pip install --system --no-editable ./shared ./backend ./cli
 # =============================================================================
 # Stage 3: Meilisearch binary
 # =============================================================================
-FROM docker.io/getmeili/meilisearch:v1.12 AS meilisearch-runtime
+FROM docker.io/getmeili/meilisearch:v1.59 AS meilisearch-runtime
 
 # =============================================================================
 # Stage 4: ffprobe for audio/video metadata
@@ -140,7 +140,8 @@ COPY supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 # Copy and set up runtime scripts
 COPY entrypoint.sh /app/entrypoint.sh
 COPY start-backend.sh /app/start-backend.sh
-RUN chmod +x /app/entrypoint.sh /app/start-backend.sh
+COPY start-meilisearch.sh /app/start-meilisearch.sh
+RUN chmod +x /app/entrypoint.sh /app/start-backend.sh /app/start-meilisearch.sh
 
 # Fix nginx permissions (Debian uses www-data, not nginx)
 RUN mkdir -p /var/cache/nginx /var/log/nginx && \

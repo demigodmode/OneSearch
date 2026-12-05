@@ -70,6 +70,15 @@ def test_admin_console_script_is_declared_and_copied_onto_path():
     assert "COPY --from=backend-builder /usr/local/bin /usr/local/bin" in dockerfile
 
 
+def test_runtime_image_bundles_meilisearch_v1_59_and_starts_it_through_the_wrapper():
+    dockerfile = Path("Dockerfile").read_text(encoding="utf-8")
+
+    assert "FROM docker.io/getmeili/meilisearch:v1.59 AS meilisearch-runtime" in dockerfile
+    assert "getmeili/meilisearch:v1.12" not in dockerfile
+    assert "COPY start-meilisearch.sh /app/start-meilisearch.sh" in dockerfile
+    assert "chmod +x /app/entrypoint.sh /app/start-backend.sh /app/start-meilisearch.sh" in dockerfile
+
+
 def test_runtime_python_packages_are_not_editable_build_paths():
     dockerfile = Path("Dockerfile").read_text(encoding="utf-8")
 
