@@ -15,11 +15,14 @@ from pathlib import Path
 
 MIB = 1024 * 1024
 
-# Measured on Meilisearch v1.12 while indexing 200k documents: roughly 0.6 GB
-# resident no matter what, plus about 0.3 GB for every indexing thread. The
-# memory cap made no difference on that version, threads did. Measure again
-# when the bundled Meilisearch version changes.
-BASE_MB = 600
+# Measured on Meilisearch v1.59 while indexing 200k documents in 2 GB
+# containers: peak process memory 1.15 GB with 1 thread, 1.28 with 2, 1.60
+# with 3, 1.79 with 4. That fits about 0.8 GB plus 0.26 GB per thread, so the
+# numbers below sit a little above it. v1.12 measured 0.6 GB plus 0.3 GB per
+# thread. On v1.12 the memory cap made no difference. On v1.59 it stops the
+# crash loop but doesn't bound the process, so the thread count still sets the
+# peak. Measure again when the bundled Meilisearch version changes.
+BASE_MB = 800
 PER_THREAD_MB = 300
 
 # the backend needs the rest for text extraction

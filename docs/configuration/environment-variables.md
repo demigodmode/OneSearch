@@ -283,7 +283,7 @@ Larger batches can improve throughput on bigger machines but use more memory. Sm
 
 **MEILI_MAX_INDEXING_THREADS**
 
-How many threads Meilisearch may use while indexing. This is the setting that decides how much memory Meilisearch needs: roughly 0.6 GB plus 0.3 GB per thread.
+How many threads Meilisearch may use while indexing. This is the setting that decides how much memory Meilisearch needs: roughly 0.8 GB plus 0.3 GB per thread.
 
 - Default: worked out at startup from the container's memory, see below
 - Default in `docker-compose.legacy.yml`: `4`
@@ -294,9 +294,9 @@ Meilisearch's own limit on indexing memory, such as `1Gb` or `800Mb`.
 
 - Default: worked out at startup alongside the thread count
 
-The Meilisearch version OneSearch currently ships doesn't hold to this limit in practice, so if memory is the problem, lower the thread count instead.
+With the bundled Meilisearch, setting this limit stops a big run from getting killed and restarted over and over. It doesn't cap the whole process, though. Meilisearch can still use more memory than the limit, so if memory is tight, lower the thread count first.
 
-You normally don't need either of these. With the default managed install, OneSearch looks at the container's memory limit when it starts (or the machine's RAM if there is no limit), keeps half of it for Meilisearch, and picks as many indexing threads as fit: 2 threads in a 2 GB container, 4 at around 3.6 GB, and more from there up to what Meilisearch would use by itself. The startup log has a line saying what it saw and what it picked:
+You normally don't need either of these. With the default managed install, OneSearch looks at the container's memory limit when it starts (or the machine's RAM if there is no limit), keeps half of it for Meilisearch, and picks as many indexing threads as fit: 2 threads in a 2 GB container, 3 at around 3.6 GB, 4 at 4 GB, and more from there up to what Meilisearch would use by itself. The startup log has a line saying what it saw and what it picked:
 
 ```
 Meilisearch indexing: 2 threads, 1024 MiB memory (container limit 2048 MiB)
@@ -306,7 +306,7 @@ If you set one of the two variables, your value is used as is and the other is s
 
 Two cases worth knowing about:
 
-- **No memory limit on the container.** OneSearch uses at most 4 threads (about 1.8 GB). That is deliberate. When Docker runs inside something that has its own limit, such as a Proxmox LXC, the container can't see that outer limit and only sees the host's RAM. If you know you have the memory, raise `MEILI_MAX_INDEXING_THREADS`.
+- **No memory limit on the container.** OneSearch uses at most 4 threads (about 2 GB). That is deliberate. When Docker runs inside something that has its own limit, such as a Proxmox LXC, the container can't see that outer limit and only sees the host's RAM. If you know you have the memory, raise `MEILI_MAX_INDEXING_THREADS`.
 - **Less than 2 GB.** OneSearch starts with 2 threads and logs a warning. Small libraries can work, but a big indexing run may get Meilisearch killed and restarted over and over. Give the container at least 2 GB.
 
 With `docker-compose.legacy.yml` Meilisearch runs in its own container, so OneSearch can't size it. The compose file defaults to 4 threads there, and both variables go to the Meilisearch service.

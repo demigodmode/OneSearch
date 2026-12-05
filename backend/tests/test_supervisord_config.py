@@ -50,7 +50,7 @@ def _meili_limits(limit_gb=None, total_gb=64, cpus=20, env=None):
 
 @pytest.mark.parametrize(
     "limit_gb, threads",
-    [(1, 2), (2, 2), (3, 3), (3.6, 4), (4, 4), (8, 10), (32, 10)],
+    [(1, 2), (2, 2), (3, 2), (3.6, 3), (4, 4), (8, 10), (32, 10)],
 )
 def test_threads_follow_the_container_limit(limit_gb, threads):
     assert _meili_limits(limit_gb=limit_gb)[0] == threads
@@ -61,7 +61,7 @@ def test_no_visible_limit_stays_at_four_threads():
     threads, memory, sizing = _meili_limits(limit_gb=None, total_gb=62)
 
     assert threads == 4
-    assert int(memory) == 1800 * 1024 * 1024
+    assert int(memory) == 2000 * 1024 * 1024
     assert "no container limit" in sizing.summary
 
 
@@ -77,7 +77,7 @@ def test_small_machines_still_get_two_threads():
 def test_memory_cap_stays_inside_the_meilisearch_share():
     _, memory, _ = _meili_limits(limit_gb=2)
 
-    # two threads want 1200 MiB but half of 2 GB is all Meilisearch gets
+    # two threads want 1400 MiB but half of 2 GB is all Meilisearch gets
     assert int(memory) == 1024 * 1024 * 1024
 
 
@@ -95,7 +95,7 @@ def test_user_thread_count_wins_and_memory_is_still_sized():
     threads, memory, sizing = _meili_limits(limit_gb=8, env={"MEILI_MAX_INDEXING_THREADS": "3"})
 
     assert threads == 3
-    assert int(memory) == 1500 * 1024 * 1024
+    assert int(memory) == 1700 * 1024 * 1024
     assert "set by you" in sizing.summary
 
 
