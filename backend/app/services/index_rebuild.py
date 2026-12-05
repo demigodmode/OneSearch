@@ -72,11 +72,12 @@ def index_is_empty(health: dict[str, Any]) -> bool:
     return health.get("document_count", 0) == 0 and not health.get("is_indexing", False)
 
 
-def index_empty_without_rebuild(db: Session, search_service) -> bool:
+async def index_empty_without_rebuild(db: Session, search_service) -> bool:
     """For the admin Status page: the index is empty and nothing will rebuild it."""
     if settings.index_auto_rebuild:
         return False
-    health = search_service.health_check()
+    # off the event loop: a stalled Meilisearch would otherwise hold up every request
+    health = await asyncio.to_thread(search_service.health_check)
     # without an index set up the counts are zeros, which doesn't mean empty
     if health.get("status") != "available" or search_service.index is None:
         return False
