@@ -215,21 +215,11 @@ def source_reindex(ctx: Context, source_id: str, full: bool):
         action = "Full reindexing" if full else "Reindexing"
         out.print(f"[dim]{action} source [cyan]{s['name']}[/cyan]...[/dim]")
 
-        result = api.reindex_source(source_id, full=full)
+        api.reindex_source(source_id, full=full)
 
-        # Backend returns: {"message": ..., "stats": {...}}
-        stats = result.get("stats", {})
-
-        out.print(f"\n[green]✓[/green] Reindex completed for [cyan]{s['name']}[/cyan]")
-        out.print(f"  Files scanned:  {stats.get('total_scanned', 0)}")
-        out.print(f"  New files:      {stats.get('new_files', 0)}")
-        out.print(f"  Modified:       {stats.get('modified_files', 0)}")
-        out.print(f"  Unchanged:      {stats.get('unchanged_files', 0)}")
-        out.print(f"  [green]Successful:   {stats.get('successful', 0)}[/green]")
-        if stats.get("failed", 0) > 0:
-            out.print(f"  [yellow]Failed:       {stats.get('failed', 0)}[/yellow]")
-        if stats.get("skipped", 0) > 0:
-            out.print(f"  Skipped:      {stats.get('skipped', 0)}")
+        # The backend answers 202 once the reindex is queued, so there are no final stats to print.
+        out.print(f"\n[green]✓[/green] Reindex started for [cyan]{s['name']}[/cyan]")
+        out.print(f"  Check progress with [cyan]onesearch status {source_id}[/cyan]")
     except APIError as e:
         err_console.print(f"[red]Error:[/red] {e.message}")
         raise SystemExit(1) from e

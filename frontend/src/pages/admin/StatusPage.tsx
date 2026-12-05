@@ -127,7 +127,15 @@ function SourceStatusCard({ source, index }: { source: SourceStatus; index: numb
               'status-dot-error'
             )} />
             <div>
-              <p className="font-medium text-foreground">{source.source_name}</p>
+              <p className="font-medium text-foreground">
+                {source.source_name}
+                {source.indexing && (
+                  <span className="ml-2 inline-flex items-center gap-1 text-xs font-normal text-brand">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    Indexing
+                  </span>
+                )}
+              </p>
               <p className="text-xs text-muted-foreground">
                 Last indexed {formatDate(source.last_indexed_at)}
                 {source.next_scan_at && (
