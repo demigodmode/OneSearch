@@ -9,9 +9,10 @@ import type { SourceStatus } from '@/types/api'
 
 let mockSources: SourceStatus[] = []
 let mockLegacyMode = false
+let mockIndexEmpty = false
 vi.mock('@/hooks/useApi', () => ({
   useHealth: () => ({ data: undefined, isLoading: false, error: null }),
-  useStatus: () => ({ data: { sources: mockSources, legacy_mode: mockLegacyMode }, isLoading: false, error: null }),
+  useStatus: () => ({ data: { sources: mockSources, legacy_mode: mockLegacyMode, index_empty_without_rebuild: mockIndexEmpty }, isLoading: false, error: null }),
 }))
 
 const base = {
@@ -64,5 +65,27 @@ describe('StatusPage legacy mode note', () => {
     mockLegacyMode = false
     renderStatus()
     expect(screen.queryByText(/legacy mode/i)).not.toBeInTheDocument()
+  })
+})
+
+describe('StatusPage empty index note', () => {
+  it('tells admins to run a full reindex when the index is empty and rebuilding is off', () => {
+    mockSources = []
+    mockLegacyMode = false
+    mockIndexEmpty = true
+    renderStatus()
+    const note = screen.getByRole('note')
+    expect(note).toHaveTextContent(/search index is empty/i)
+    expect(note).toHaveTextContent(/automatic rebuilding is turned off/i)
+    expect(note).toHaveTextContent(/full reindex/i)
+    expect(note).toHaveTextContent(/sources page/i)
+  })
+
+  it('hides the note once the index has documents again', () => {
+    mockSources = []
+    mockLegacyMode = false
+    mockIndexEmpty = false
+    renderStatus()
+    expect(screen.queryByText(/search index is empty/i)).not.toBeInTheDocument()
   })
 })

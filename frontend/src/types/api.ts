@@ -328,6 +328,7 @@ export interface IndexRebuildStatus {
 export interface StatusResponse {
   sources: SourceStatus[]
   legacy_mode?: boolean
+  index_empty_without_rebuild?: boolean
 }
 
 // ============================================================================

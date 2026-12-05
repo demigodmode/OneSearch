@@ -16,7 +16,7 @@ from ..db.database import get_db
 from ..models import User
 from ..services.indexer import IndexingService
 from ..services.search import SearchService, meili_service
-from ..services.index_rebuild import rebuild_status
+from ..services.index_rebuild import index_empty_without_rebuild, rebuild_status
 from .auth import require_admin, require_signed_in
 
 logger = logging.getLogger(__name__)
@@ -71,7 +71,11 @@ async def get_status(db: Session = Depends(get_db), current_user: User = Depends
                 "error": "Status unavailable",
             })
 
-    return {"sources": status_list, "legacy_mode": legacy_meili_mode()}
+    return {
+        "sources": status_list,
+        "legacy_mode": legacy_meili_mode(),
+        "index_empty_without_rebuild": await index_empty_without_rebuild(db, meili_service),
+    }
 
 
 @router.get("/status/{source_id}")
