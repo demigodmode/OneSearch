@@ -149,7 +149,9 @@ class IndexRebuildService:
         deadline = time.monotonic() + self._wait_seconds
         while True:
             health = self._search.health_check()
-            if health.get("status") != "available":
+            # Health can be "available" before the index is set up, and then the counts are
+            # zeros. Only connect() sets the index, so wait for it before trusting the counts.
+            if health.get("status") != "available" or self._search.index is None:
                 # the backend can come up before Meilisearch does
                 self._search.connect()
             elif not self._upgrade_running():

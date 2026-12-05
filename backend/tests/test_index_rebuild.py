@@ -25,10 +25,11 @@ from app.services.scheduler import get_source_lock
 
 
 class FakeSearch:
-    def __init__(self, documents=0, upgrading_for=0, unreachable_for=0):
+    def __init__(self, documents=0, upgrading_for=0, unreachable_for=0, connected=True):
         self.documents = documents
         self.upgrading_for = upgrading_for
         self.unreachable_for = unreachable_for
+        self.index = object() if connected else None
         self.client = SimpleNamespace(get_tasks=self._get_tasks)
 
     def _get_tasks(self, params):
@@ -42,9 +43,12 @@ class FakeSearch:
         if self.unreachable_for > 0:
             self.unreachable_for -= 1
             return {"status": "error", "error": "Meilisearch health check failed"}
-        return {"status": "available", "document_count": self.documents, "is_indexing": False}
+        # like the real service: counts only come back once the index is set up
+        documents = self.documents if self.index is not None else 0
+        return {"status": "available", "document_count": documents, "is_indexing": False}
 
     def connect(self):
+        self.index = object()
         return True
 
 
@@ -167,6 +171,15 @@ def test_it_waits_for_an_in_place_upgrade_before_judging_the_index(engine, db, d
     search.health_check = health_after_upgrade
 
     assert service(engine, search).run_if_needed() is False
+    assert dispatched == []
+
+
+def test_a_backend_that_started_before_meilisearch_does_not_read_an_empty_index(engine, db, dispatched):
+    # The health client works before the index is set up, so health looks available
+    # with zero documents. Only connect() sets the index and the real counts.
+    add_source(db, "docs")
+
+    assert service(engine, FakeSearch(documents=40, connected=False)).run_if_needed() is False
     assert dispatched == []
 
 
