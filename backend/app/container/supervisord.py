@@ -42,11 +42,8 @@ stderr_logfile_maxbytes=0
 environment={uvicorn_environment}
 """
 
-MEILISEARCH_COMMAND = " ".join([
-    "/usr/local/bin/meilisearch",
-    "--db-path /app/meili_data",
-    "--http-addr 127.0.0.1:7700",
-])
+# The wrapper upgrades an index left by an older Meilisearch, see start-meilisearch.sh.
+MEILISEARCH_COMMAND = "/app/start-meilisearch.sh"
 
 MEILISEARCH_ENVIRONMENT = [
     'MEILI_MASTER_KEY="%(ENV_MEILI_MASTER_KEY)s"',

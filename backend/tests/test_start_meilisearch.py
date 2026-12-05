@@ -1,0 +1,208 @@
+# Copyright (C) 2026 demigodmode
+# SPDX-License-Identifier: AGPL-3.0-only
+
+"""Tests for the managed Meilisearch start script, using a stand-in binary."""
+
+import os
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32" or shutil.which("bash") is None,
+    reason="the start script is a bash script for the Linux image",
+)
+
+SCRIPT = Path("start-meilisearch.sh").resolve()
+ENGINE = "1.59.0"
+
+# Pretends to be Meilisearch 1.59.0. An index from another version only opens with
+# MEILI_UPGRADE_DB set, and the first FAKE_UPGRADE_FAILS upgrade attempts fail.
+FAKE_MEILISEARCH = """#!/bin/bash
+if [ "$1" = "--version" ]; then echo "meilisearch 1.59.0"; exit 0; fi
+db="$2"
+echo "run upgrade_db=${MEILI_UPGRADE_DB:-unset} threads=${MEILI_MAX_INDEXING_THREADS:-unset} memory=${MEILI_MAX_INDEXING_MEMORY:-unset}" >> "$FAKE_LOG"
+if [ -f "$db/VERSION" ] && [ "$(tr -d '[:space:]' < "$db/VERSION")" != "1.59.0" ]; then
+    [ "${MEILI_UPGRADE_DB:-}" = "true" ] || { echo "database version is incompatible" >&2; exit 1; }
+    attempt=$(wc -l < "$FAKE_LOG")
+    [ "$attempt" -le "${FAKE_UPGRADE_FAILS:-0}" ] && { echo "upgrade failed" >&2; exit 1; }
+    [ "${FAKE_HANG:-no}" = "yes" ] && exec sleep 30
+    echo "1.59.0" > "$db/VERSION"
+    exit 0
+fi
+[ "${FAKE_ALWAYS_FAILS:-no}" = "yes" ] && exit 1
+mkdir -p "$db"
+echo "1.59.0" > "$db/VERSION"
+exit 0
+"""
+
+
+@pytest.fixture
+def meili(tmp_path):
+    binary = tmp_path / "meilisearch"
+    binary.write_text(FAKE_MEILISEARCH)
+    binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
+    db = tmp_path / "meili_data"
+    (db / "indexes").mkdir(parents=True)
+    (db / "indexes" / "documents.mdb").write_text("index data")
+    log = tmp_path / "runs.log"
+
+    def env_for(**extra):
+        return {
+            **os.environ,
+            "ONESEARCH_MEILI_BIN": str(binary),
+            "ONESEARCH_MEILI_DB_PATH": str(db),
+            "FAKE_LOG": str(log),
+            **extra,
+        }
+
+    def run(**extra):
+        result = subprocess.run(
+            ["bash", str(SCRIPT)], env=env_for(**extra), capture_output=True, text=True, timeout=30
+        )
+        runs = log.read_text().splitlines() if log.exists() else []
+        return result, runs
+
+    def start(**extra):
+        return subprocess.Popen(
+            ["bash", str(SCRIPT)], env=env_for(**extra), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+
+    return db, run, start, log
+
+
+def _wait_for_lines(path, count, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists() and len(path.read_text().splitlines()) >= count:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"{path} never reached {count} lines")
+
+
+def test_a_current_index_starts_with_the_upgrade_setting_on(meili):
+    db, run, _, _ = meili
+    (db / "VERSION").write_text(f"{ENGINE}\n")
+
+    result, runs = run()
+
+    assert result.returncode == 0
+    assert runs == ["run upgrade_db=true threads=unset memory=unset"]
+    assert (db / "indexes" / "documents.mdb").read_text() == "index data"
+
+
+def test_an_older_index_is_upgraded_in_place(meili):
+    db, run, _, _ = meili
+    (db / "VERSION").write_text("1.12.8\n")
+
+    result, runs = run()
+
+    assert result.returncode == 0
+    assert len(runs) == 1
+    assert (db / "VERSION").read_text().strip() == ENGINE
+    assert (db / "indexes" / "documents.mdb").read_text() == "index data"
+
+
+def test_an_older_index_in_the_data_ms_folder_is_upgraded_in_place(meili):
+    # v1.59 writes its VERSION inside data.ms/ when it isn't given --db-path
+    db, run, _, _ = meili
+    (db / "data.ms").mkdir()
+    (db / "data.ms" / "VERSION").write_text("1.12.8\n")
+
+    result, runs = run()
+
+    assert result.returncode == 0
+    assert len(runs) == 1
+    assert (db / "data.ms" / "VERSION").read_text().strip() == ENGINE
+    assert (db / "indexes" / "documents.mdb").read_text() == "index data"
+
+
+def test_a_failed_upgrade_that_works_on_the_next_try_keeps_the_index(meili):
+    db, run, _, _ = meili
+    (db / "VERSION").write_text("1.12.8\n")
+
+    result, runs = run(FAKE_UPGRADE_FAILS="1")
+
+    assert result.returncode == 0
+    assert len(runs) == 2
+    assert "could not upgrade" in result.stderr
+    assert (db / "VERSION").read_text().strip() == ENGINE
+    assert (db / "indexes" / "documents.mdb").read_text() == "index data"
+
+
+def test_an_index_that_cannot_be_upgraded_is_discarded_and_meilisearch_starts_empty(meili):
+    db, run, _, _ = meili
+    (db / "VERSION").write_text("1.12.8\n")
+
+    result, runs = run(FAKE_UPGRADE_FAILS="99")
+
+    assert result.returncode == 0
+    assert len(runs) == 3  # two attempts at the upgrade, then a clean start
+    assert not (db / "indexes").exists()
+    assert (db / "VERSION").read_text().strip() == ENGINE
+    assert "Discarding the search index written by Meilisearch 1.12.8" in result.stderr
+    assert "rebuild it from your sources" in result.stderr
+
+
+def test_a_discard_also_clears_an_index_in_the_data_ms_folder(meili):
+    db, run, _, _ = meili
+    (db / "data.ms").mkdir()
+    (db / "data.ms" / "VERSION").write_text("1.12.8\n")
+
+    result, runs = run(FAKE_UPGRADE_FAILS="99")
+
+    assert result.returncode == 0
+    assert not (db / "data.ms").exists()
+    assert (db / "VERSION").read_text().strip() == ENGINE
+
+
+def test_a_failure_that_is_not_about_the_index_version_keeps_the_index(meili):
+    db, run, _, _ = meili
+    (db / "VERSION").write_text(f"{ENGINE}\n")
+
+    result, runs = run(FAKE_ALWAYS_FAILS="yes")
+
+    assert result.returncode == 1
+    assert len(runs) == 1
+    assert (db / "indexes" / "documents.mdb").read_text() == "index data"
+
+
+def test_a_first_start_with_no_index_version_just_starts(meili):
+    db, run, _, _ = meili
+    shutil.rmtree(db / "indexes")
+
+    result, runs = run()
+
+    assert result.returncode == 0
+    assert len(runs) == 1
+
+
+def test_sizing_variables_reach_meilisearch(meili):
+    db, run, _, _ = meili
+    (db / "VERSION").write_text(f"{ENGINE}\n")
+
+    result, runs = run(MEILI_MAX_INDEXING_THREADS="2", MEILI_MAX_INDEXING_MEMORY="1073741824")
+
+    assert runs == ["run upgrade_db=true threads=2 memory=1073741824"]
+
+
+def test_stopping_during_an_upgrade_exits_cleanly_and_keeps_the_index(meili):
+    db, _, start, log = meili
+    (db / "VERSION").write_text("1.12.8\n")
+    proc = start(FAKE_HANG="yes")
+    _wait_for_lines(log, 1)
+
+    proc.send_signal(signal.SIGTERM)
+    _, err = proc.communicate(timeout=10)
+
+    assert proc.returncode == 0
+    assert "could not upgrade" not in err
+    assert (db / "indexes" / "documents.mdb").read_text() == "index data"
+    assert (db / "VERSION").read_text().strip() == "1.12.8"
+    assert len(log.read_text().splitlines()) == 1
