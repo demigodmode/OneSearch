@@ -9,6 +9,7 @@ import { useAuth } from '@/contexts/useAuth'
 import { Button } from '@/components/ui/button'
 import { OneSearchLogo } from '@/components/OneSearchLogo'
 import { useAppSettings } from '@/hooks/useApi'
+import { IndexRebuildBanner } from '@/components/IndexRebuildBanner'
 
 interface NavItem {
   path: string
@@ -127,6 +128,8 @@ export default function SettingsLayout() {
           </div>
         </div>
       </header>
+
+      <IndexRebuildBanner />
 
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
         <div className="flex flex-col md:flex-row gap-6 md:gap-8">

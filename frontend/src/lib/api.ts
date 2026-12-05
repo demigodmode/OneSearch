@@ -36,6 +36,7 @@ import type {
   UpdateUserRequest,
   User,
   AppSettings,
+  IndexRebuildStatus,
   AppSettingsUpdate,
   Agent, AgentDetails, AgentEnrollment, ProcessingMode,
   LocalSourceRootsResponse,
@@ -392,6 +393,13 @@ export async function clearStaleFailed(id: string): Promise<{ cleared: number; r
 // App Settings
 // ============================================================================
 
+/**
+ * Whether the search index is being rebuilt. Readable by every signed-in user.
+ */
+export async function getIndexRebuild(): Promise<IndexRebuildStatus> {
+  return apiFetch<IndexRebuildStatus>('/index-rebuild')
+}
+
 export async function getAppSettings(): Promise<AppSettings> {
   return apiFetch<AppSettings>('/settings')
 }
@@ -722,4 +730,5 @@ export const queryKeys = {
   agents: ['agents'] as const,
   agent: (id: string) => ['agents', id] as const,
   localSourceRoots: ['sources', 'local-roots'] as const,
+  indexRebuild: ['indexRebuild'] as const,
 }

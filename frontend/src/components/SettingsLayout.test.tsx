@@ -6,8 +6,9 @@ import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import SettingsLayout from './SettingsLayout'
 
-const { useAppSettingsMock } = vi.hoisted(() => ({
+const { useAppSettingsMock, rebuildMock } = vi.hoisted(() => ({
   useAppSettingsMock: vi.fn(() => ({ data: { remote_agents_enabled: false } })),
+  rebuildMock: vi.fn(() => ({ state: 'idle', total_sources: 0, completed_sources: 0, waiting_sources: 0, started_at: null })),
 }))
 
 let role: 'admin' | 'member' = 'admin'
@@ -17,7 +18,10 @@ vi.mock('@/contexts/useAuth', () => ({
     logout: vi.fn(),
   }),
 }))
-vi.mock('@/hooks/useApi', () => ({ useAppSettings: () => useAppSettingsMock() }))
+vi.mock('@/hooks/useApi', () => ({
+  useAppSettings: () => useAppSettingsMock(),
+  useIndexRebuild: () => ({ data: rebuildMock() }),
+}))
 
 function renderAt(path: string) {
   return render(<MemoryRouter initialEntries={[path]}><SettingsLayout /></MemoryRouter>)
@@ -81,6 +85,25 @@ describe('SettingsLayout member sidebar', () => {
   it('does not load server app settings', () => {
     renderAt('/settings')
     expect(useAppSettingsMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('SettingsLayout index rebuild banner', () => {
+  it('shows the rebuild banner below the header to members and admins', () => {
+    for (const r of ['admin', 'member'] as const) {
+      role = r
+      rebuildMock.mockReturnValue({ state: 'running', total_sources: 4, completed_sources: 1, waiting_sources: 0, started_at: null })
+      const { unmount } = renderAt('/account')
+      expect(screen.getByRole('status')).toHaveTextContent('1 of 4 sources done')
+      unmount()
+    }
+  })
+
+  it('hides the banner when no rebuild is running', () => {
+    role = 'admin'
+    rebuildMock.mockReturnValue({ state: 'idle', total_sources: 0, completed_sources: 0, waiting_sources: 0, started_at: null })
+    renderAt('/admin/sources')
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
   })
 })
 
