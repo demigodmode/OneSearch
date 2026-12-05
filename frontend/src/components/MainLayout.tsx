@@ -6,6 +6,7 @@ import { Settings, LogOut, User } from 'lucide-react'
 import { useAuth } from '@/contexts/useAuth'
 import { Button } from '@/components/ui/button'
 import { OneSearchLogo } from '@/components/OneSearchLogo'
+import { IndexRebuildBanner } from '@/components/IndexRebuildBanner'
 
 export default function MainLayout() {
   const { user, logout } = useAuth()
@@ -62,6 +63,8 @@ export default function MainLayout() {
           </div>
         </div>
       </header>
+
+      <IndexRebuildBanner />
 
       {/* Main content */}
       <main>

@@ -23,6 +23,11 @@ from app.config import settings
 from app.api.auth import hash_password, create_access_token
 
 
+# The startup rebuild check runs against the real database and search server,
+# so it stays off while tests start the app.
+settings.index_auto_rebuild = False
+
+
 @pytest.fixture(autouse=True)
 def generated_session_secret_in_tmp(tmp_path_factory):
     """Keep the generated session key out of /app/data during tests."""

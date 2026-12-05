@@ -34,6 +34,7 @@ from .api.auth import allow_anyone, get_secret_key
 from .config import settings
 from .db.database import engine, get_db
 from .request_body_limits import RemoteAgentBodyLimitMiddleware
+from .services.index_rebuild import start_index_rebuild_if_enabled
 from .services.remote_files import extract_uploads, sweep_extract_uploads
 from .services.scheduler import SchedulerService
 from .services.search import meili_service
@@ -80,6 +81,7 @@ async def lifespan(app: FastAPI):
     scheduler.start()
     app.state.scheduler = scheduler
     extract_upload_task = asyncio.create_task(sweep_extract_uploads(extract_uploads))
+    start_index_rebuild_if_enabled(engine, meili_service)
 
     try:
         yield

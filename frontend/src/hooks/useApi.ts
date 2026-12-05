@@ -22,6 +22,7 @@ import {
   getHealth,
   getAppSettings,
   updateAppSettings,
+  getIndexRebuild,
   queryKeys,
   getAgents, getAgent, createAgentEnrollment, approveAgent, disableAgent, revokeAgent, updateAgentProcessingMode,
   getLocalSourceRoots, listSourceBatches,
@@ -68,6 +69,17 @@ export function useStatus() {
     queryFn: getStatus,
     refetchInterval: 30000,
     staleTime: 10000,
+  })
+}
+
+/**
+ * Automatic index rebuild progress. Polls every few seconds while one runs, and rarely otherwise.
+ */
+export function useIndexRebuild() {
+  return useQuery({
+    queryKey: queryKeys.indexRebuild,
+    queryFn: getIndexRebuild,
+    refetchInterval: (query) => (query.state.data?.state === 'running' ? 5000 : 60000),
   })
 }
 

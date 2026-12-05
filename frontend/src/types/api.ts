@@ -314,6 +314,17 @@ export interface HealthResponse {
  * Overall status response from /api/status
  * Note: API returns { sources: [...] }, not a bare array
  */
+/**
+ * Progress of an automatic search index rebuild, from /api/index-rebuild
+ */
+export interface IndexRebuildStatus {
+  state: 'idle' | 'running'
+  total_sources: number
+  completed_sources: number
+  waiting_sources: number
+  started_at: string | null
+}
+
 export interface StatusResponse {
   sources: SourceStatus[]
 }

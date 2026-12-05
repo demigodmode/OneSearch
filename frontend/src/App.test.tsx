@@ -17,7 +17,10 @@ vi.mock('@/contexts/useAuth', () => ({
   }),
 }))
 vi.mock('./contexts/AuthContext', () => ({ AuthProvider: ({ children }: { children: React.ReactNode }) => children }))
-vi.mock('@/hooks/useApi', () => ({ useAppSettings: () => ({ data: { remote_agents_enabled: false } }) }))
+vi.mock('@/hooks/useApi', () => ({
+  useAppSettings: () => ({ data: { remote_agents_enabled: false } }),
+  useIndexRebuild: () => ({ data: undefined }),
+}))
 vi.mock('./pages/SearchPage', () => ({ default: () => <p>search page</p> }))
 vi.mock('./pages/AccountPage', () => ({ default: () => <p>account page</p> }))
 vi.mock('./pages/admin/SettingsPage', () => ({ default: () => <p>settings page</p> }))
