@@ -21,13 +21,15 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from ..config import settings
-from ..models import AppSetting, IndexedFile, Source
+from ..models import Agent, AgentJob, AppSetting, IndexedFile, Source
+from .agent_jobs import AgentJobService
 from .scan_dispatcher import AgentUnavailableError, RemoteAgentsDisabledError, ScanDispatcher
 from .scheduler import get_source_lock
 
 logger = logging.getLogger(__name__)
 
 STATE_KEY = "index_rebuild_state"
+TERMINAL_JOB_STATUSES = ("completed", "failed", "cancelled")
 IDLE = {
     "state": "idle",
     "total_sources": 0,
@@ -129,11 +131,20 @@ class IndexRebuildService:
             else:
                 logger.info("Resuming search index rebuild, %d source(s) left", len(state["pending"]))
 
-            while state["pending"]:
-                source_id = state["pending"][0]
-                self._reindex(db, source_id)
-                state["pending"] = state["pending"][1:]
+            # A waiting source counts as done only once its full reindex finishes, so the
+            # loop keeps going until nothing is pending and nothing is waiting.
+            while state["pending"] or state["waiting"]:
+                if state["pending"]:
+                    source_id = state["pending"][0]
+                    waiting = self._reindex(db, source_id)
+                    state["pending"] = state["pending"][1:]
+                    if waiting is not None:
+                        state["waiting"].append(waiting)
+                    _save_state(db, state)
+                self._check_waiting(db, state)
                 _save_state(db, state)
+                if not state["pending"] and state["waiting"]:
+                    self._pause()
             _save_state(db, None)
             logger.info("Search index rebuild finished")
             return True
@@ -174,37 +185,122 @@ class IndexRebuildService:
         results = tasks.get("results") if isinstance(tasks, dict) else getattr(tasks, "results", None)
         return bool(results)
 
-    def _reindex(self, db: Session, source_id: str) -> None:
+    def _pause(self) -> None:
+        time.sleep(self._poll_seconds)
+
+    def _dispatch(self, db: Session, source_id: str):
+        loop = asyncio.new_event_loop()
+        try:
+            # "schedule" lets an offline agent pick the job up when it comes back
+            return loop.run_until_complete(
+                ScanDispatcher(db, self._search).dispatch(source_id, "schedule", full=True)
+            )
+        finally:
+            loop.close()
+
+    def _reindex(self, db: Session, source_id: str) -> dict[str, Any] | None:
+        """Reindex one source. Returns a waiting entry if the source has to wait for its agent."""
         source = db.get(Source, source_id)
         if source is None:
-            return
-        is_local = getattr(source, "location_type", "local") != "agent"
-        lock = get_source_lock(source_id) if is_local else None
-        if lock is not None:
-            # blocking on purpose: a manual reindex already running is waited for
-            lock.acquire()
+            return None
+        if getattr(source, "location_type", "local") == "agent":
+            return self._queue_remote(db, source_id, source.agent_id)
+
+        # blocking on purpose: a manual reindex already running is waited for
+        lock = get_source_lock(source_id)
+        lock.acquire()
         try:
-            loop = asyncio.new_event_loop()
-            try:
-                # "schedule" lets an offline agent pick the job up when it comes back
-                loop.run_until_complete(
-                    ScanDispatcher(db, self._search).dispatch(source_id, "schedule", full=True)
-                )
-            finally:
-                loop.close()
-            if is_local:
-                source.last_scan_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            self._dispatch(db, source_id)
+            source.last_scan_at = datetime.now(timezone.utc).replace(tzinfo=None)
             db.commit()
             logger.info("Rebuilt search index for source '%s'", source_id)
-        except (RemoteAgentsDisabledError, AgentUnavailableError):
-            db.rollback()
-            logger.warning("Could not queue a rebuild for remote source '%s', its agent is unavailable", source_id)
         except Exception:
             db.rollback()
             logger.exception("Rebuilding source '%s' failed, moving on", source_id)
         finally:
-            if lock is not None:
-                lock.release()
+            lock.release()
+        return None
+
+    def _queue_remote(self, db: Session, source_id: str, agent_id: str | None) -> dict[str, Any] | None:
+        try:
+            job = self._dispatch(db, source_id)
+            db.commit()
+        except (RemoteAgentsDisabledError, AgentUnavailableError) as error:
+            db.rollback()
+            logger.warning("Remote source '%s' waits for its agent (%s)", source_id, type(error).__name__)
+            return {"source_id": source_id, "agent_id": agent_id, "job_id": None}
+        except Exception:
+            db.rollback()
+            logger.exception("Queueing a rebuild for remote source '%s' failed, moving on", source_id)
+            return None
+        return {"source_id": source_id, "agent_id": agent_id, "job_id": job.id}
+
+    def _check_waiting(self, db: Session, state: dict[str, Any]) -> None:
+        """Drop waiting sources that are finished or can't finish, retry the ones without a job."""
+        db.expire_all()
+        kept = []
+        for entry in state["waiting"]:
+            updated = self._advance_waiting(db, entry)
+            if updated is not None:
+                kept.append(updated)
+        state["waiting"] = kept
+
+    def _advance_waiting(self, db: Session, entry: dict[str, Any]) -> dict[str, Any] | None:
+        """The entry as it should be kept, or None when it leaves the waiting list."""
+        source = db.get(Source, entry["source_id"])
+        if source is None or source.location_type != "agent" or source.agent_id != entry["agent_id"]:
+            # deleted, or moved off the agent it was queued for
+            self._cancel_pending_job(db, entry["job_id"])
+            return None
+        agent = db.get(Agent, source.agent_id)
+        if agent is None or agent.status in ("revoked", "disabled"):
+            self._cancel_pending_job(db, entry["job_id"])
+            logger.warning("Dropping source '%s' from the rebuild, its agent is no longer active", source.id)
+            return None
+
+        if entry["job_id"] is not None:
+            job = db.get(AgentJob, entry["job_id"])
+            if job is None:
+                return None
+            if job.status not in TERMINAL_JOB_STATUSES:
+                return entry
+            if _job_is_full(job):
+                return None
+            # Our job was coalesced into a non-full scan that has now finished, so the
+            # full reindex still has to be queued.
+        return self._retry_remote(db, source, entry)
+
+    def _retry_remote(self, db: Session, source: Source, entry: dict[str, Any]) -> dict[str, Any]:
+        """Queue the full reindex for a waiting source that has no job yet."""
+        try:
+            job = self._dispatch(db, source.id)
+            db.commit()
+        except (RemoteAgentsDisabledError, AgentUnavailableError):
+            db.rollback()
+            entry["job_id"] = None
+            return entry
+        except Exception:
+            db.rollback()
+            logger.exception("Retrying the rebuild for remote source '%s' failed", source.id)
+            entry["job_id"] = None
+            return entry
+        entry["job_id"] = job.id
+        return entry
+
+    def _cancel_pending_job(self, db: Session, job_id: str | None) -> None:
+        if job_id is None:
+            return
+        job = db.get(AgentJob, job_id)
+        if job is not None and job.status == "pending":
+            AgentJobService(db).cancel(job_id)
+            db.commit()
+
+
+def _job_is_full(job: AgentJob) -> bool:
+    try:
+        return json.loads(job.payload).get("full") is True
+    except (TypeError, ValueError):
+        return False
 
 
 def start_index_rebuild_if_enabled(engine, search_service) -> IndexRebuildService | None:
