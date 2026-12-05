@@ -202,7 +202,7 @@ def test_source_delete_is_logged_with_its_name(client, db_session, stored_source
 
 
 def test_reindex_is_logged_with_the_full_flag(client, db_session, stored_source, fake_reindex):
-    assert client.post(f"/api/sources/{stored_source.id}/reindex?full=true").status_code == 200
+    assert client.post(f"/api/sources/{stored_source.id}/reindex?full=true").status_code == 202
 
     event = _only(db_session, "source.reindexed")
     assert event.target_label == "Docs"

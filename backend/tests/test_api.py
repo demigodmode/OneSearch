@@ -761,12 +761,12 @@ class TestReindexEndpoint:
 
         response = client.post(f"/api/sources/{sample_source.id}/reindex")
 
-        assert response.status_code == 200, \
-            f"Expected 200, got {response.status_code}: {response.json()}"
+        assert response.status_code == 202, \
+            f"Expected 202, got {response.status_code}: {response.json()}"
 
     @pytest.mark.asyncio
     async def test_reindex_source_success(self, client, sample_source, meili_available):
-        """Test reindexing returns statistics
+        """Test reindexing is accepted and runs in the background
 
         Requires Meilisearch to be running. Will skip if unavailable.
         """
@@ -775,15 +775,12 @@ class TestReindexEndpoint:
 
         response = client.post(f"/api/sources/{sample_source.id}/reindex")
 
-        assert response.status_code == 200, \
-            f"Expected 200, got {response.status_code}: {response.json()}"
+        assert response.status_code == 202, \
+            f"Expected 202, got {response.status_code}: {response.json()}"
 
         data = response.json()
         assert "message" in data
-        assert "stats" in data
-        assert "total_scanned" in data["stats"]
-        assert "successful" in data["stats"]
-        assert "failed" in data["stats"]
+        assert data["status"] == "running"
 
 
 class TestCleanFailedFilesEndpoint:
@@ -1038,8 +1035,8 @@ class TestSearchEndpoint:
 
         response = client.post("/api/search", json=search_query)
 
-        assert response.status_code == 200, \
-            f"Expected 200, got {response.status_code}: {response.json()}"
+        assert response.status_code == 202, \
+            f"Expected 202, got {response.status_code}: {response.json()}"
 
         data = response.json()
         assert "results" in data
@@ -1068,8 +1065,8 @@ class TestSearchEndpoint:
 
         response = client.post("/api/search", json=search_query)
 
-        assert response.status_code == 200, \
-            f"Expected 200, got {response.status_code}: {response.json()}"
+        assert response.status_code == 202, \
+            f"Expected 202, got {response.status_code}: {response.json()}"
 
         data = response.json()
         assert "results" in data

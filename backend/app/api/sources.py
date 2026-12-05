@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -19,7 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from onesearch_shared import BrowseResult
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, selectinload, sessionmaker
 
 from ..config import settings
 from ..db.database import get_db
@@ -1086,6 +1087,34 @@ async def delete_source(
     return None
 
 
+def _run_local_reindex(engine, source_id: str, full: bool, lock: threading.Lock) -> None:
+    """Run a local reindex outside the request. Expects the caller to hold `lock`, releases it."""
+    db = sessionmaker(autocommit=False, autoflush=False, bind=engine)()
+    try:
+        loop = asyncio.new_event_loop()
+        try:
+            stats = loop.run_until_complete(
+                ScanDispatcher(db, meili_service).dispatch(source_id, "manual", full=full)
+            )
+        finally:
+            loop.close()
+
+        source = db.get(Source, source_id)
+        if source is not None:
+            source.last_scan_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            db.commit()
+        logger.info(
+            f"Reindex complete for '{source_id}': "
+            f"{stats.successful} successful, {stats.failed} failed, {stats.skipped} skipped"
+        )
+    except Exception:
+        db.rollback()
+        logger.exception(f"Reindexing failed for source '{source_id}'")
+    finally:
+        db.close()
+        lock.release()
+
+
 @router.post("/{source_id}/reindex")
 async def reindex_source(
     source_id: str,
@@ -1144,65 +1173,30 @@ async def reindex_source(
             detail=f"Indexing already in progress for source '{source_id}'",
         )
 
-    logger.info(f"Starting reindex for source: {source_id}")
-
     try:
-        from sqlalchemy.orm import sessionmaker
-        from starlette.concurrency import run_in_threadpool
-
         _audit_source(db, current_user, AuditAction.SOURCE_REINDEXED, source, {"full": full})
         db.commit()
-        db_bind = db.get_bind()
-
-        def sync_index_wrapper():
-            import asyncio
-
-            SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=db_bind)
-            thread_db = SessionLocal()
-
-            try:
-                loop = asyncio.new_event_loop()
-                try:
-                    stats = loop.run_until_complete(
-                        ScanDispatcher(thread_db, meili_service).dispatch(
-                            source_id, "manual", full=full
-                        )
-                    )
-
-                    # Update last_scan_at
-                    source_record = thread_db.get(Source, source_id)
-                    if source_record:
-                        source_record.last_scan_at = datetime.now(timezone.utc).replace(tzinfo=None)
-                        thread_db.commit()
-
-                    return stats
-                finally:
-                    loop.close()
-            finally:
-                thread_db.close()
-
-        stats = await run_in_threadpool(sync_index_wrapper)
-
-        logger.info(
-            f"Reindex complete for '{source_id}': "
-            f"{stats.successful} successful, {stats.failed} failed, {stats.skipped} skipped"
+        # The lock travels with the thread: it is released when the background run ends.
+        thread = threading.Thread(
+            target=_run_local_reindex,
+            args=(db.get_bind(), source_id, full, lock),
+            name=f"reindex-{source_id}",
+            daemon=True,
         )
-
-        return {
-            "message": f"Reindexing completed for source '{source_id}'",
-            "stats": stats.to_dict(),
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Reindexing failed for source '{source_id}': {e}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Reindexing failed due to an internal error",
-        )
-    finally:
+        thread.start()
+    except BaseException:
         lock.release()
+        raise
+
+    logger.info(f"Started reindex for source: {source_id} (full={full})")
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content={
+            "message": f"Reindex started for source '{source_id}'",
+            "status": "running",
+            "full": full,
+        },
+    )
 
 
 @router.post("/{source_id}/clear-stale")

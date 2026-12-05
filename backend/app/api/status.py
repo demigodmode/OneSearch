@@ -15,6 +15,7 @@ from ..config import legacy_meili_mode
 from ..db.database import get_db
 from ..models import User
 from ..services.indexer import IndexingService
+from ..services.scheduler import get_source_lock
 from ..services.search import SearchService, meili_service
 from ..services.index_rebuild import index_empty_without_rebuild, rebuild_status, sources_waiting_for_agents
 from .auth import require_admin, require_signed_in
@@ -61,6 +62,11 @@ async def get_status(db: Session = Depends(get_db), current_user: User = Depends
     for source in sources:
         try:
             source_status = indexing_service.get_source_status(source.id)
+            # agent sources run elsewhere, their lock is never taken here
+            source_status["indexing"] = (
+                getattr(source, "location_type", "local") != "agent"
+                and get_source_lock(source.id).locked()
+            )
             status_list.append(source_status)
         except Exception:
             logger.exception("Failed to get status for source %s", source.id)
