@@ -40,6 +40,12 @@ describe('IndexRebuildBanner', () => {
     expect(banner).toHaveTextContent('2 of 5 sources done')
   })
 
+  it('hides the banner when the only thing left is sources waiting on offline agents', () => {
+    rebuild = running({ state: 'waiting_for_agents', completed_sources: 4, waiting_sources: 1 })
+    const { container } = render(<IndexRebuildBanner />)
+    expect(container).toBeEmptyDOMElement()
+  })
+
   it('counts sources waiting on their agent', () => {
     rebuild = running({ completed_sources: 1, waiting_sources: 2 })
     render(<IndexRebuildBanner />)
