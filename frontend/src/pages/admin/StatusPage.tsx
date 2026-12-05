@@ -249,7 +249,7 @@ export default function StatusPage() {
       </div>
 
       {statusData?.legacy_mode && (
-        <Alert className="mb-8">
+        <Alert role="note" className="mb-8">
           <AlertDescription>
             Legacy mode is deprecated and will be removed in OneSearch 2.0.0. Moving to managed
             Meilisearch takes a few steps, see the{' '}

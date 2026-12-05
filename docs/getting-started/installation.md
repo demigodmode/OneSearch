@@ -111,7 +111,7 @@ Open http://localhost:8000 in your browser. You should see the OneSearch search 
 
 ### Advanced: legacy external Meilisearch mode (deprecated)
 
-Legacy mode is deprecated as of 1.9.0 and will be removed in OneSearch 2.0.0. New installs should use the default compose file, which runs managed Meilisearch inside the OneSearch container. Existing installs can keep using legacy mode until 2.0.0, and it's still a fit if you run Meilisearch separately on purpose.
+Legacy mode is deprecated as of 1.9.0 and will be removed in OneSearch 2.0.0. New installs should use the default compose file, which runs managed Meilisearch inside the OneSearch container. Existing installs can keep using legacy mode until 2.0.0.
 
 To use the old two-container setup, download the legacy compose file:
 
