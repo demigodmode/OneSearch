@@ -67,6 +67,30 @@ There is no major-only tag like `1`.
 
 ---
 
+## Upgrading to 1.9.0
+
+Nothing to set up. Pull the new image and restart as usual.
+
+1.9.0 ships a newer search engine, Meilisearch v1.59 instead of v1.12. The index it keeps on disk has a new format, so on the first start Meilisearch converts your existing index in place. Your documents, sources and users stay as they are. On a small library this takes a second or two. On a big one, give the first start a bit longer before you worry.
+
+If that conversion fails, OneSearch deletes the old index and rebuilds it from your sources by itself. While it runs, everyone sees a banner saying search results are incomplete, with a count of sources done. Sources on a remote agent that's offline wait until the agent is back. Once only those are left, the banner goes away and admins see a note on the Status page listing them. You can turn the automatic rebuild off with `INDEX_AUTO_REBUILD=false`, see [Environment variables](../configuration/environment-variables.md).
+
+The image is bigger than before, because the new Meilisearch binary is.
+
+Once 1.9.0 has converted the index, older versions can't read it and search won't start. If you need to go back to 1.8.x, stop OneSearch, delete the index volume, start the older image, then run a **Full reindex** on each source:
+
+```bash
+docker compose down
+docker volume ls | grep onesearch_index   # the name starts with your compose project name
+docker volume rm <that volume>
+```
+
+Only the index volume goes. Your data volume (sources, users, settings) stays.
+
+If you run the two-container setup (`docker-compose.legacy.yml`), note that legacy mode is deprecated. It still works in 1.9.0, with your current Meilisearch. It will be removed in 2.0.0, so plan the move with [Migrating to managed Meilisearch](migrate-to-managed-meilisearch.md). Admins see a note about this on the Status page. The 1.9.0 legacy compose file moves Meilisearch to v1.59 and converts its index on first start too. That only happens if you replace your compose file with the new one, and it's optional for now.
+
+---
+
 ## Upgrading to 1.8.1
 
 Nothing to set up. Search now also looks at a file's tags, keywords, subject and author (Markdown front matter, Office properties and PDF info). Files that are already indexed only get this after a **Full reindex** of their source on the Sources page. A normal Reindex isn't enough, because it skips files that haven't changed.

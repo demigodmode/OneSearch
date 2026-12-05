@@ -5,6 +5,32 @@ All notable changes to OneSearch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- The bundled search engine is now Meilisearch v1.59 (was v1.12). On the first start it converts your existing index in place, so upgrading is still just pulling the new image. If the conversion fails, OneSearch rebuilds the index from your sources by itself and shows everyone a banner until it's done. The image is larger because of the new binary.
+- Reindex and Full reindex on the Sources page start in the background now. The dialog closes right away, and the Status page shows the source as indexing until it's done. `onesearch source reindex` says the reindex started instead of waiting for it. (#348)
+- Automatic indexing limits were re-measured on the new Meilisearch. A container with about 3.6 GB now gets 3 indexing threads instead of 4.
+
+### Added
+
+- OneSearch rebuilds the search index by itself when it finds it empty but your sources were indexed before, for example after a lost index volume. `INDEX_AUTO_REBUILD=false` turns that off, and admins then get a Status page note asking for a full reindex. Sources on an offline agent wait for their agent, and admins see which ones on the Status page.
+
+### Deprecated
+
+- Legacy mode (`docker-compose.legacy.yml`, Meilisearch in its own container) is deprecated and will be removed in 2.0.0. It still works, including with Meilisearch v1.12. Admins see a note on the Status page and a warning in the logs. The legacy compose file now uses Meilisearch v1.59 with in-place conversion, if you choose to replace yours.
+
+### Fixed
+
+- Full reindex on a big local source kept the dialog spinning and then showed "Could not start the full reindex" after a minute, even though the reindex was still running. (#348)
+
+### Upgrade notes
+
+- After upgrading, older versions can't read the converted index. Going back to 1.8.x means deleting the index volume and running a full reindex on each source. The [upgrade notes](https://onesearch.readthedocs.io/en/latest/getting-started/upgrading/#upgrading-to-190) have the commands.
+
+---
+
 ## [1.8.1] - 2026-11-27
 
 ### Fixed
