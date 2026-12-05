@@ -1035,8 +1035,8 @@ class TestSearchEndpoint:
 
         response = client.post("/api/search", json=search_query)
 
-        assert response.status_code == 202, \
-            f"Expected 202, got {response.status_code}: {response.json()}"
+        assert response.status_code == 200, \
+            f"Expected 200, got {response.status_code}: {response.json()}"
 
         data = response.json()
         assert "results" in data
@@ -1065,8 +1065,8 @@ class TestSearchEndpoint:
 
         response = client.post("/api/search", json=search_query)
 
-        assert response.status_code == 202, \
-            f"Expected 202, got {response.status_code}: {response.json()}"
+        assert response.status_code == 200, \
+            f"Expected 200, got {response.status_code}: {response.json()}"
 
         data = response.json()
         assert "results" in data
