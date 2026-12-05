@@ -401,7 +401,7 @@ def test_an_offline_agent_source_waits_and_counts_done_when_its_full_reindex_fin
     assert ScriptedService(engine, FakeSearch(documents=0), agent_comes_back).run_if_needed() is True
 
     assert seen == [{
-        "state": "running",
+        "state": "waiting_for_agents",
         "total_sources": 1,
         "completed_sources": 0,
         "waiting_sources": 1,
@@ -555,3 +555,128 @@ def test_a_restart_while_waiting_picks_the_wait_back_up(engine, db):
     assert ScriptedService(engine, FakeSearch(documents=0), agent_comes_back).run_if_needed() is True
     assert seen == [1]
     assert fresh_status(engine) == index_rebuild.IDLE
+
+
+def test_a_rebuild_only_waiting_on_offline_agents_is_waiting_for_agents(engine, db, member_client, db_session):
+    add_agent(db_session, "agent-1", status="offline")
+    add_remote_source(db_session, "photos", "agent-1")
+    enable_remote_agents(db_session)
+    db_session.add(AppSetting(key=STATE_KEY, value=json.dumps({
+        "started_at": "2026-10-07T00:00:00+00:00", "total": 1, "pending": [],
+        "waiting": [{"source_id": "photos", "agent_id": "agent-1", "job_id": None}],
+    })))
+    db_session.commit()
+
+    body = member_client.get("/api/index-rebuild").json()
+    assert body["state"] == "waiting_for_agents"
+    assert body["waiting_sources"] == 1
+
+
+def test_an_online_agent_working_its_job_keeps_the_rebuild_running(engine, db):
+    add_agent(db, "agent-1", status="online")
+    add_remote_source(db, "photos", "agent-1")
+    enable_remote_agents(db)
+    seen = []
+
+    def pause():
+        seen.append(fresh_status(engine)["state"])
+        finish_job(engine, "photos")
+
+    assert ScriptedService(engine, FakeSearch(documents=0), pause).run_if_needed() is True
+
+    assert seen == ["running"]
+
+
+def test_an_agent_coming_back_switches_the_rebuild_back_to_running(engine, db):
+    add_agent(db, "agent-1", status="offline")
+    add_remote_source(db, "photos", "agent-1")
+    enable_remote_agents(db)
+    seen = []
+
+    def pause():
+        seen.append(fresh_status(engine)["state"])
+        if len(seen) == 1:
+            agent = sessionmaker(bind=engine)()
+            row = agent.get(Agent, "agent-1")
+            row.status = "online"
+            row.last_seen_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            agent.commit()
+            agent.close()
+        else:
+            finish_job(engine, "photos")
+
+    assert ScriptedService(engine, FakeSearch(documents=0), pause).run_if_needed() is True
+
+    assert seen == ["waiting_for_agents", "running"]
+
+
+def test_turning_remote_agents_off_is_waiting_for_agents(engine, db):
+    add_agent(db, "agent-1", status="online")
+    add_remote_source(db, "photos", "agent-1")
+    enable_remote_agents(db, enabled=False)
+    seen = []
+
+    def pause():
+        seen.append(fresh_status(engine)["state"])
+        if len(seen) == 1:
+            enable_remote_agents(db)
+        else:
+            finish_job(engine, "photos")
+
+    assert ScriptedService(engine, FakeSearch(documents=0), pause).run_if_needed() is True
+
+    assert seen == ["waiting_for_agents", "running"]
+
+
+def test_admin_status_lists_sources_waiting_on_an_offline_agent(client, db_session):
+    add_agent(db_session, "agent-1", status="offline")
+    add_remote_source(db_session, "photos", "agent-1")
+    enable_remote_agents(db_session)
+    db_session.add(AppSetting(key=STATE_KEY, value=json.dumps({
+        "started_at": "2026-10-07T00:00:00+00:00", "total": 1, "pending": [],
+        "waiting": [{"source_id": "photos", "agent_id": "agent-1", "job_id": None}],
+    })))
+    db_session.commit()
+
+    body = client.get("/api/status").json()
+    assert body["waiting_for_agents"] == [{
+        "source_id": "photos",
+        "source_name": "photos",
+        "agent_id": "agent-1",
+        "agent_name": "agent-1",
+    }]
+
+
+def test_admin_status_list_is_empty_while_the_rebuild_is_still_running(client, db_session):
+    add_agent(db_session, "agent-1", status="online")
+    add_remote_source(db_session, "photos", "agent-1")
+    enable_remote_agents(db_session)
+    db_session.add(AppSetting(key=STATE_KEY, value=json.dumps({
+        "started_at": "2026-10-07T00:00:00+00:00", "total": 2, "pending": ["docs"],
+        "waiting": [{"source_id": "photos", "agent_id": "agent-1", "job_id": None}],
+    })))
+    db_session.commit()
+
+    assert client.get("/api/status").json()["waiting_for_agents"] == []
+
+
+def test_admin_status_list_is_empty_once_the_source_finishes(client, db_session):
+    # the client reads the same database the rebuild writes to, so use its engine
+    engine = db_session.get_bind()
+    add_agent(db_session, "agent-1", status="offline")
+    add_remote_source(db_session, "photos", "agent-1")
+    enable_remote_agents(db_session)
+    seen = []
+
+    def pause():
+        seen.append(client.get("/api/status").json()["waiting_for_agents"])
+        finish_job(engine, "photos")
+
+    assert ScriptedService(engine, FakeSearch(documents=0), pause).run_if_needed() is True
+
+    assert len(seen[0]) == 1
+    assert client.get("/api/status").json()["waiting_for_agents"] == []
+
+
+def test_member_cannot_read_the_admin_waiting_list(member_client, db_session):
+    assert member_client.get("/api/status").status_code == 403
