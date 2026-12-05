@@ -46,6 +46,8 @@ curl -X POST "http://localhost:8000/api/sources/documents/reindex?full=true" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
+The reindex runs in the background, so the command returns right away. Watch progress with `onesearch status documents`, or on the Status page.
+
 ## What gets indexed
 
 Supported formats get full text extraction where possible. PDFs, Office docs, Markdown, text, code, RTF, EPUB, subtitles, comics, images, RAW photos, and media files all have dedicated handling.
