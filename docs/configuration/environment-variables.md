@@ -270,6 +270,17 @@ Maximum login attempts per minute from one IP address before requests get reject
 - Default: `5`
 - Unit: Attempts per minute
 
+### Index rebuild
+
+**INDEX_AUTO_REBUILD**
+
+Whether OneSearch rebuilds the search index by itself on startup. When it's on and the search index is empty but files were indexed before, OneSearch reindexes every source and shows a banner to everyone until it finishes. This happens after a failed Meilisearch upgrade, or when the index volume is lost or replaced.
+
+- Default: `true`
+- Options: `true`, `false`
+
+Turn it off if you'd rather decide when a reindex happens, for example on a slow machine where a full rebuild would hurt. With it off, nothing runs on startup. If the index is empty anyway, admins see a note on the Status page asking them to run a full reindex on their sources from the Sources page. Members don't see anything.
+
 ### Indexing internals
 
 **MEILISEARCH_BATCH_SIZE**
