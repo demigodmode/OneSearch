@@ -17,10 +17,18 @@ def test_legacy_compose_keeps_two_container_mode():
     text = Path("docker-compose.legacy.yml").read_text()
 
     assert "  meilisearch:" in text
-    assert "getmeili/meilisearch:v1.12" in text
+    assert "getmeili/meilisearch:v1.59" in text
     assert "MEILI_URL=http://meilisearch:7700" in text
     assert "ONESEARCH_MANAGED_MEILI=true" not in text
     assert "MEILI_NO_ANALYTICS=true" in text
+
+
+def test_legacy_compose_upgrades_existing_index_in_place():
+    # An index written by v1.12 won't open on v1.59 without this.
+    legacy = Path("docker-compose.legacy.yml").read_text()
+    meilisearch_service = legacy.split("  onesearch:")[0]
+
+    assert "- MEILI_UPGRADE_DB=true" in meilisearch_service
 
 
 def test_compose_files_expose_runtime_uid_gid_defaults():

@@ -11,6 +11,7 @@ from typing import List
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
+from ..config import legacy_meili_mode
 from ..db.database import get_db
 from ..models import User
 from ..services.indexer import IndexingService
@@ -61,7 +62,7 @@ async def get_status(db: Session = Depends(get_db), current_user: User = Depends
                 "error": "Status unavailable",
             })
 
-    return {"sources": status_list}
+    return {"sources": status_list, "legacy_mode": legacy_meili_mode()}
 
 
 @router.get("/status/{source_id}")

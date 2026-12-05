@@ -1194,6 +1194,22 @@ class TestStatusEndpoint:
         data = response.json()
         assert data["sources"][0]["error"] == "Status unavailable"
 
+    def test_status_reports_legacy_mode_when_not_managed(self, client, monkeypatch):
+        monkeypatch.delenv("ONESEARCH_MANAGED_MEILI", raising=False)
+
+        response = client.get("/api/status")
+
+        assert response.status_code == 200
+        assert response.json()["legacy_mode"] is True
+
+    def test_status_reports_managed_mode(self, client, monkeypatch):
+        monkeypatch.setenv("ONESEARCH_MANAGED_MEILI", "true")
+
+        response = client.get("/api/status")
+
+        assert response.status_code == 200
+        assert response.json()["legacy_mode"] is False
+
     def test_get_source_status_success(self, client, sample_source):
         """Test getting status for specific source"""
         response = client.get(f"/api/status/{sample_source.id}")

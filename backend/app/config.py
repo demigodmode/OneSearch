@@ -5,6 +5,7 @@
 Application configuration using pydantic-settings
 Loads settings from environment variables
 """
+import os
 from typing import Literal
 
 from pydantic import field_validator, model_validator
@@ -134,3 +135,11 @@ class Settings(BaseSettings):
 
 # Global settings instance
 settings = Settings()
+
+
+def legacy_meili_mode() -> bool:
+    """True when OneSearch isn't running its own Meilisearch. Deprecated, removed in 2.0.0.
+
+    Reads the same variable the container's entrypoint and supervisord config check.
+    """
+    return os.environ.get("ONESEARCH_MANAGED_MEILI", "false").lower() != "true"

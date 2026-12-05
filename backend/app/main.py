@@ -31,7 +31,7 @@ from .api import (
 )
 from .api import settings as settings_api
 from .api.auth import allow_anyone, get_secret_key
-from .config import settings
+from .config import legacy_meili_mode, settings
 from .db.database import engine, get_db
 from .request_body_limits import RemoteAgentBodyLimitMiddleware
 from .services.remote_files import extract_uploads, sweep_extract_uploads
@@ -44,6 +44,17 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
 logger = logging.getLogger(__name__)
+
+LEGACY_MODE_NOTICE = (
+    "Legacy mode (ONESEARCH_MANAGED_MEILI is not true) is deprecated and will be removed in "
+    "OneSearch 2.0.0. To move to managed Meilisearch, see "
+    "https://onesearch.readthedocs.io/en/latest/getting-started/migrate-to-managed-meilisearch/"
+)
+
+
+def log_legacy_mode_notice() -> None:
+    if legacy_meili_mode():
+        logger.warning(LEGACY_MODE_NOTICE)
 
 
 async def stop_extract_upload_sweeper(task: asyncio.Task, registry=extract_uploads) -> None:
@@ -64,6 +75,7 @@ async def lifespan(app: FastAPI):
     logger.info(f"Log level: {settings.log_level}")
     logger.info(f"Database: {settings.database_url.split('://')[0]}")
     logger.info(f"Meilisearch: {settings.meili_url}")
+    log_legacy_mode_notice()
 
     # Load or create the signing key now, so a missing SESSION_SECRET is logged
     # and an unwritable data dir stops startup instead of the first sign-in.
