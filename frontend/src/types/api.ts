@@ -316,6 +316,7 @@ export interface HealthResponse {
  */
 export interface StatusResponse {
   sources: SourceStatus[]
+  legacy_mode?: boolean
 }
 
 // ============================================================================

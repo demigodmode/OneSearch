@@ -8,9 +8,10 @@ import StatusPage from './StatusPage'
 import type { SourceStatus } from '@/types/api'
 
 let mockSources: SourceStatus[] = []
+let mockLegacyMode = false
 vi.mock('@/hooks/useApi', () => ({
   useHealth: () => ({ data: undefined, isLoading: false, error: null }),
-  useStatus: () => ({ data: { sources: mockSources }, isLoading: false, error: null }),
+  useStatus: () => ({ data: { sources: mockSources, legacy_mode: mockLegacyMode }, isLoading: false, error: null }),
 }))
 
 const base = {
@@ -42,5 +43,26 @@ describe('StatusPage next scan', () => {
     mockSources = [{ ...base, source_id: 'docs', scan_schedule: null, next_scan_at: null }]
     renderStatus()
     expect(screen.queryByText(/Next scan/)).not.toBeInTheDocument()
+  })
+})
+
+describe('StatusPage legacy mode note', () => {
+  it('shows the deprecation note with a link to the migration guide in legacy mode', () => {
+    mockSources = []
+    mockLegacyMode = true
+    renderStatus()
+    expect(screen.getByText(/legacy mode is deprecated/i)).toBeInTheDocument()
+    expect(screen.getByText(/2\.0\.0/)).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: /migration guide/i })).toHaveAttribute(
+      'href',
+      'https://onesearch.readthedocs.io/en/latest/getting-started/migrate-to-managed-meilisearch/',
+    )
+  })
+
+  it('hides the note in managed mode', () => {
+    mockSources = []
+    mockLegacyMode = false
+    renderStatus()
+    expect(screen.queryByText(/legacy mode/i)).not.toBeInTheDocument()
   })
 })
