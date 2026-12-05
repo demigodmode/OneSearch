@@ -4,15 +4,16 @@
 """Tests for rebuilding the search index when it has gone missing."""
 
 import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.config import settings
-from app.models import AppSetting, Base, IndexedFile, Source
+from app.models import Agent, AgentJob, AppSetting, Base, IndexedFile, Source
 from app.services import index_rebuild
 from app.services.index_rebuild import (
     STATE_KEY,
@@ -20,7 +21,6 @@ from app.services.index_rebuild import (
     rebuild_status,
     start_index_rebuild_if_enabled,
 )
-from app.services.scan_dispatcher import AgentUnavailableError
 from app.services.scheduler import get_source_lock
 
 
@@ -97,8 +97,6 @@ def dispatched(monkeypatch, engine):
             })
             if source_id == "explodes":
                 raise RuntimeError("boom")
-            if source_id == "offline-agent":
-                raise AgentUnavailableError()
             if source_id == "docs":
                 # a source added mid-rebuild must not be part of it
                 self.db.add(Source(id="added-later", name="later", root_path="/data/later"))
@@ -246,17 +244,6 @@ def test_one_source_failing_does_not_stop_the_rest(engine, db, dispatched):
     assert rebuild_status(db)["state"] == "idle"
 
 
-def test_an_offline_agent_source_is_logged_and_the_rebuild_moves_on(engine, db, dispatched):
-    add_source(db, "offline-agent", location_type="agent")
-    add_source(db, "docs")
-
-    assert service(engine, FakeSearch(documents=0)).run_if_needed() is True
-
-    assert [c["source"] for c in dispatched][:2] == ["offline-agent", "docs"]
-    assert dispatched[0]["lock_held"] is False
-    assert rebuild_status(db)["state"] == "idle"
-
-
 def test_rebuild_does_not_start_when_turned_off(monkeypatch, engine):
     started = []
     monkeypatch.setattr(IndexRebuildService, "start_in_background", lambda self: started.append(self))
@@ -308,3 +295,263 @@ def test_status_endpoint_reports_progress_to_an_admin(client, db_session):
 def test_status_endpoint_needs_a_signed_in_user(client, db_session):
     client.headers.pop("Authorization")
     assert client.get("/api/index-rebuild").status_code == 401
+
+
+class SimulatedRestartError(Exception):
+    pass
+
+
+class ScriptedService(IndexRebuildService):
+    """Runs a callback where the real service would wait, so tests can play the agents."""
+
+    def __init__(self, engine, search, on_pause):
+        super().__init__(engine, search, poll_seconds=0, wait_seconds=1)
+        self.on_pause = on_pause
+
+    def _pause(self):
+        self.on_pause()
+
+
+def fresh_status(engine):
+    session = sessionmaker(bind=engine)()
+    try:
+        return rebuild_status(session)
+    finally:
+        session.close()
+
+
+def add_agent(db, agent_id, status="online"):
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    db.add(Agent(
+        id=agent_id,
+        name=agent_id,
+        platform="linux",
+        version="1",
+        protocol_version=3,
+        token_hash=f"hash-{agent_id}",
+        allowed_roots='[{"root_id":"data","path":"/data"}]',
+        status=status,
+        approved_at=now,
+        last_seen_at=now,
+    ))
+    db.commit()
+
+
+def add_remote_source(db, source_id, agent_id):
+    db.add(Source(
+        id=source_id,
+        name=source_id,
+        root_path=f"/data/{source_id}",
+        location_type="agent",
+        agent_id=agent_id,
+        processing_mode="on_agent",
+    ))
+    db.add(IndexedFile(source_id=source_id, path=f"/data/{source_id}/a.txt", status="success"))
+    db.commit()
+
+
+def enable_remote_agents(db, enabled=True):
+    row = db.get(AppSetting, "remote_agents_enabled")
+    if row is None:
+        db.add(AppSetting(key="remote_agents_enabled", value="true" if enabled else "false"))
+    else:
+        row.value = "true" if enabled else "false"
+    db.commit()
+
+
+def pending_job(db, source_id):
+    return db.scalar(select(AgentJob).where(AgentJob.source_id == source_id, AgentJob.status.in_(
+        ("pending", "claimed", "running")
+    )))
+
+
+def finish_job(engine, source_id, status="completed"):
+    """What the agent does when it's done: the job reaches a terminal state."""
+    session = sessionmaker(bind=engine)()
+    try:
+        job = session.scalar(select(AgentJob).where(AgentJob.active_key == source_id))
+        job.status = status
+        job.active_key = None
+        job.completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        session.commit()
+    finally:
+        session.close()
+
+
+def job_status(engine, job_id):
+    session = sessionmaker(bind=engine)()
+    try:
+        return session.get(AgentJob, job_id).status
+    finally:
+        session.close()
+
+
+def test_an_offline_agent_source_waits_and_counts_done_when_its_full_reindex_finishes(engine, db):
+    add_agent(db, "agent-1", status="offline")
+    add_remote_source(db, "photos", "agent-1")
+    enable_remote_agents(db)
+    seen = []
+
+    def agent_comes_back():
+        seen.append(fresh_status(engine))
+        job = sessionmaker(bind=engine)().scalar(select(AgentJob))
+        assert json.loads(job.payload)["full"] is True
+        finish_job(engine, "photos")
+
+    assert ScriptedService(engine, FakeSearch(documents=0), agent_comes_back).run_if_needed() is True
+
+    assert seen == [{
+        "state": "running",
+        "total_sources": 1,
+        "completed_sources": 0,
+        "waiting_sources": 1,
+        "started_at": seen[0]["started_at"],
+    }]
+    assert fresh_status(engine) == index_rebuild.IDLE
+
+
+def test_the_rebuild_moves_on_past_a_waiting_source_and_waits_for_every_remote_job(engine, db):
+    add_agent(db, "agent-1", status="offline")
+    add_agent(db, "agent-2", status="online")
+    add_remote_source(db, "photos", "agent-1")
+    add_remote_source(db, "music", "agent-2")
+    enable_remote_agents(db)
+    counts = []
+
+    def pause():
+        counts.append((rebuild_status(db)["completed_sources"], rebuild_status(db)["waiting_sources"]))
+        if len(counts) == 1:
+            # the online agent is quick, the offline one is still away
+            finish_job(engine, "music")
+        elif len(counts) == 2:
+            finish_job(engine, "photos")
+
+    assert ScriptedService(engine, FakeSearch(documents=0), pause).run_if_needed() is True
+
+    # both were queued up front, neither counts as done until its job finishes
+    assert counts == [(0, 2), (1, 1)]
+    assert fresh_status(engine) == index_rebuild.IDLE
+
+
+def test_remote_agents_turned_off_waits_and_queues_once_they_are_back_on(engine, db):
+    add_agent(db, "agent-1")
+    add_remote_source(db, "photos", "agent-1")
+    enable_remote_agents(db, enabled=False)
+    seen = []
+
+    def pause():
+        seen.append(fresh_status(engine)["waiting_sources"])
+        if len(seen) == 1:
+            enable_remote_agents(db)
+        else:
+            assert pending_job(db, "photos") is not None
+            finish_job(engine, "photos")
+
+    assert ScriptedService(engine, FakeSearch(documents=0), pause).run_if_needed() is True
+
+    assert seen == [1, 1]
+    assert fresh_status(engine) == index_rebuild.IDLE
+
+
+def test_a_revoked_agent_drops_its_source_from_waiting(engine, db):
+    add_agent(db, "agent-1", status="offline")
+    add_remote_source(db, "photos", "agent-1")
+    enable_remote_agents(db)
+    queued = []
+
+    def pause():
+        agent = db.get(Agent, "agent-1")
+        queued.append(pending_job(db, "photos").id)
+        agent.status = "revoked"
+        db.commit()
+
+    assert ScriptedService(engine, FakeSearch(documents=0), pause).run_if_needed() is True
+
+    assert fresh_status(engine) == index_rebuild.IDLE
+    assert job_status(engine, queued[0]) == "cancelled"
+
+
+def test_a_deleted_source_drops_out_of_waiting(engine, db):
+    add_agent(db, "agent-1", status="offline")
+    add_remote_source(db, "photos", "agent-1")
+    enable_remote_agents(db)
+
+    def pause():
+        session = sessionmaker(bind=engine)()
+        source = session.get(Source, "photos")
+        session.delete(source)
+        session.commit()
+        session.close()
+
+    assert ScriptedService(engine, FakeSearch(documents=0), pause).run_if_needed() is True
+
+    assert fresh_status(engine) == index_rebuild.IDLE
+
+
+def test_a_failed_full_reindex_also_leaves_the_waiting_list(engine, db):
+    add_agent(db, "agent-1", status="offline")
+    add_remote_source(db, "photos", "agent-1")
+    enable_remote_agents(db)
+
+    def pause():
+        finish_job(engine, "photos", status="failed")
+
+    assert ScriptedService(engine, FakeSearch(documents=0), pause).run_if_needed() is True
+
+    assert fresh_status(engine) == index_rebuild.IDLE
+
+
+def test_a_scheduled_scan_already_queued_gets_a_full_reindex_after_it(engine, db):
+    # the scheduled job is coalesced into the one already queued, so the full
+    # reindex has to be queued again once that scan is done
+    add_agent(db, "agent-1", status="offline")
+    add_remote_source(db, "photos", "agent-1")
+    enable_remote_agents(db)
+    db.add(AgentJob(
+        id="scheduled",
+        agent_id="agent-1",
+        source_id="photos",
+        kind="scan",
+        reason="schedule",
+        status="pending",
+        processing_mode="on_agent",
+        active_key="photos",
+        payload=json.dumps({"full": False}),
+        checkpoint="{}",
+    ))
+    db.commit()
+    full_jobs = []
+
+    def pause():
+        # first the scheduled scan, then the full reindex that replaces it
+        finish_job(engine, "photos")
+        full_jobs.append(True)
+
+    assert ScriptedService(engine, FakeSearch(documents=0), pause).run_if_needed() is True
+
+    assert len(full_jobs) == 2
+    assert fresh_status(engine) == index_rebuild.IDLE
+
+
+def test_a_restart_while_waiting_picks_the_wait_back_up(engine, db):
+    add_agent(db, "agent-1", status="offline")
+    add_remote_source(db, "photos", "agent-1")
+    enable_remote_agents(db)
+
+    def crash():
+        raise SimulatedRestartError()
+
+    with pytest.raises(SimulatedRestartError):
+        ScriptedService(engine, FakeSearch(documents=0), crash).run_if_needed()
+    assert fresh_status(engine)["waiting_sources"] == 1
+
+    # the new process finds the state, doesn't start over, and waits for the same job
+    seen = []
+
+    def agent_comes_back():
+        seen.append(fresh_status(engine)["waiting_sources"])
+        finish_job(engine, "photos")
+
+    assert ScriptedService(engine, FakeSearch(documents=0), agent_comes_back).run_if_needed() is True
+    assert seen == [1]
+    assert fresh_status(engine) == index_rebuild.IDLE
