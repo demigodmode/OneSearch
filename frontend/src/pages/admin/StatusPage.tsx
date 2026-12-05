@@ -260,6 +260,15 @@ export default function StatusPage() {
         </Alert>
       )}
 
+      {statusData?.index_empty_without_rebuild && (
+        <Alert role="note" className="mb-8">
+          <AlertDescription>
+            The search index is empty and automatic rebuilding is turned off (INDEX_AUTO_REBUILD=false).
+            Run a full reindex on your sources from the Sources page.
+          </AlertDescription>
+        </Alert>
+      )}
+
       {/* System status — compact summary */}
       <div
         className="flex flex-wrap items-center gap-x-5 gap-y-2 mb-8 text-sm animate-fade-in-up animate-initial"
