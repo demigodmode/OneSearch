@@ -278,6 +278,23 @@ def test_a_failed_upgrade_is_reported_to_admins(engine, db, dispatched):
     assert "restart" in flag["action"].lower()
 
 
+@pytest.mark.parametrize("legacy, auto_rebuild, expected, not_expected", [
+    (False, True, "restart onesearch", "container"),
+    (False, False, "full reindex", "container"),
+    (True, True, "restart the meilisearch container", "restart onesearch"),
+    (True, False, "full reindex", "restart onesearch"),
+])
+def test_the_upgrade_failure_action_matches_the_setup(monkeypatch, engine, legacy, auto_rebuild, expected, not_expected):
+    monkeypatch.setattr(index_rebuild, "legacy_meili_mode", lambda: legacy)
+    monkeypatch.setattr(settings, "index_auto_rebuild", auto_rebuild)
+
+    action = index_rebuild.index_upgrade_failure(FakeSearch(upgrade_failed=True))["action"].lower()
+
+    assert expected in action
+    assert not_expected not in action
+    assert ("rebuilds the index" in action) is auto_rebuild
+
+
 def test_no_upgrade_failure_is_reported_when_the_upgrade_is_fine(engine, db, dispatched):
     assert index_rebuild.index_upgrade_failure(FakeSearch(documents=3)) is None
 
