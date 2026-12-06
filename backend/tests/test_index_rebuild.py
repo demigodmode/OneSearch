@@ -23,7 +23,7 @@ from app.services.index_rebuild import (
     start_index_rebuild_if_enabled,
 )
 from app.services.reindex_errors import reindex_errors
-from app.services.scheduler import get_source_lock
+from app.services.scheduler import source_lock_held
 
 
 def meili_api_error(code, status_code=400):
@@ -129,7 +129,7 @@ def dispatched(monkeypatch, engine):
                 "reason": reason,
                 "full": full,
                 "completed_before": rebuild_status(self.db)["completed_sources"],
-                "lock_held": get_source_lock(source_id).locked(),
+                "lock_held": source_lock_held(source_id),
             })
             if source_id == "explodes":
                 raise RuntimeError("boom")
@@ -166,7 +166,7 @@ def test_local_sources_are_reindexed_under_their_source_lock(engine, db, dispatc
     service(engine, FakeSearch(documents=0)).run_if_needed()
 
     assert dispatched[0]["lock_held"] is True
-    assert get_source_lock("docs").locked() is False
+    assert source_lock_held("docs") is False
 
 
 def test_a_source_added_during_the_rebuild_is_not_part_of_it(engine, db, dispatched):

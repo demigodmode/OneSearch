@@ -38,9 +38,10 @@ if [ -f "$db/VERSION" ] && [ "$(tr -d '[:space:]' < "$db/VERSION")" != "1.59.0" 
     [ "${MEILI_UPGRADE_DB:-}" = "true" ] || { echo "database version is incompatible" >&2; exit 1; }
     v="$(tr -d '[:space:]' < "$db/VERSION")"
     fail() {
-        echo "$1" >&2
+        if [ -n "${FAKE_NOISE_BEFORE:-}" ]; then yes "migration progress detail" | head -c "$FAKE_NOISE_BEFORE" >&2; fi
+        if [ -n "${FAKE_LONG_LINE:-}" ]; then head -c "$FAKE_LONG_LINE" /dev/zero | tr '\\0' x >&2; fi
+        if [ "${FAKE_LATE_LINE:-no}" = "yes" ]; then ( sleep 0.5; echo "$1" >&2 ) & else echo "$1" >&2; fi
         if [ -n "${FAKE_NOISE:-}" ]; then yes "migration progress detail" | head -c "$FAKE_NOISE" >&2; fi
-        if [ "${FAKE_LATE_LINE:-no}" = "yes" ]; then ( sleep 0.5; echo "$1" >&2 ) & fi
         exit 1
     }
     [ "${FAKE_UNRELATED_ERROR:-no}" = "yes" ] && fail "ERROR could not read the dump /data/pre-upgrade.dump: No such file or directory (os error 2)"
@@ -336,6 +337,33 @@ def test_a_long_upgrade_log_does_not_block_the_engine_and_still_reaches_stderr(m
     assert result.returncode == 0
     assert "Discarding the search index written by Meilisearch 1.9.0" in result.stderr
     assert result.stderr.count("migration progress detail") > 40000
+
+
+def test_a_refusal_after_several_megabytes_of_noise_still_discards(meili):
+    db, run, _, _ = meili
+    (db / "VERSION").write_text("1.9.0\n")
+
+    result, runs = run(FAKE_UPGRADE_FAILS="99", FAKE_NOISE_BEFORE="3145728")
+
+    assert result.returncode == 0
+    assert len(runs) == 3
+    assert "Discarding the search index written by Meilisearch 1.9.0" in result.stderr
+    assert result.stderr.count("migration progress detail") > 40000
+    assert not (db / "indexes").exists()
+
+
+def test_a_refusal_at_the_end_of_an_unterminated_multi_megabyte_line_still_discards(meili):
+    db, run, _, _ = meili
+    (db / "VERSION").write_text("1.9.0\n")
+
+    result, runs = run(FAKE_UPGRADE_FAILS="99", FAKE_LONG_LINE="3145728")
+
+    assert result.returncode == 0
+    assert len(runs) == 3
+    assert "Discarding the search index written by Meilisearch 1.9.0" in result.stderr
+    # the two upgrade attempts each forward their long line; the final start is not captured
+    assert result.stderr.count("x" * 3145728) == 2
+    assert not (db / "indexes").exists()
 
 
 def test_a_final_error_line_that_arrives_after_the_engine_exits_still_counts(meili):

@@ -53,10 +53,8 @@ older_than() {
     [ "$1" != "$2" ] && [ "$(printf '%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]
 }
 
-# Only the first megabyte of stderr is kept. The upgrade error comes out at startup,
-# so this is plenty, and the rest is drained so the engine never blocks on a full pipe.
-CAPTURE_BYTES=1048576
 WORK=""
+MARKER=""
 
 cleanup() {
     [ -n "$WORK" ] && rm -rf "$WORK"
@@ -72,17 +70,14 @@ forward_stop() {
 }
 trap forward_stop TERM INT
 
-# Copies stderr to our own stderr as it arrives, and keeps the first CAPTURE_BYTES
-# in $CAPTURE for upgrade_failed.
+# Copies stderr to our own stderr as it arrives. When the refusal shows up anywhere in
+# the stream, it leaves a marker file for upgrade_failed. Nothing is stored otherwise.
+# Plain awk (mawk in the image) on purpose: it reads the stream without a size cap.
 copy_stderr() {
-    local line kept=0
-    while [ "$kept" -lt "$CAPTURE_BYTES" ] && { IFS= read -r line || [ -n "$line" ]; }; do
-        printf '%s\n' "$line" >&2
-        printf '%s\n' "$line" >> "$CAPTURE"
-        kept=$((kept + ${#line} + 1))
-    done
-    # past the cap, hand the rest to cat: bash read goes byte by byte on a pipe
-    exec cat >&2
+    awk -v refusal="$1" -v marker="$MARKER" '
+        index($0, refusal) && !found { found = 1; print "refused" > marker; close(marker) }
+        { print > "/dev/stderr"; fflush("/dev/stderr") }
+    '
 }
 
 # Waits until the process is really gone. A trapped signal can end a plain wait early.
@@ -112,12 +107,11 @@ run_meilisearch() {
         if [ -z "$WORK" ]; then
             WORK="$(mktemp -d)" || exit 1
         fi
-        CAPTURE="$WORK/stderr.log"
+        MARKER="$WORK/upgrade-refused"
         fifo="$WORK/stderr.fifo"
-        : > "$CAPTURE"
-        rm -f "$fifo"
+        rm -f "$MARKER" "$fifo"
         mkfifo "$fifo" || exit 1
-        copy_stderr < "$fifo" &
+        copy_stderr "Database version $(index_version) is too old to be upgraded via \`--upgrade-db\`" < "$fifo" &
         reader=$!
         "$MEILI_BIN" --db-path "$DB_DIR" --http-addr 127.0.0.1:7700 2> "$fifo" &
         child=$!
@@ -139,10 +133,8 @@ run_meilisearch() {
 # Anything else (bad key, port in use, disk full, a dump file that's missing) is left
 # for supervisord to retry.
 upgrade_failed() {
-    local index
     starts_from_older_index || return 1
-    index="$(index_version)" || return 1
-    grep -qF "Database version $index is too old to be upgraded via \`--upgrade-db\`" "$CAPTURE"
+    [ -n "$MARKER" ] && [ -f "$MARKER" ]
 }
 
 status=0
