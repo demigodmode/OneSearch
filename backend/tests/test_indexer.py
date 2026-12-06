@@ -1675,3 +1675,46 @@ class TestBusyErrorBeforeSubmit:
         mock_search_service.index_documents.assert_not_awaited()
         db_session.rollback()
         assert db_session.query(IndexedFile).filter_by(source_id="busy_src", status="failed").count() == 0
+
+
+class TestRowLookupsStayInMemory:
+    """A run reads indexed_files once. Looking rows up per file is what made big runs quadratic."""
+
+    @pytest.mark.asyncio
+    @patch('app.services.indexer.FileScanner')
+    async def test_a_run_does_not_query_indexed_files_per_file(
+        self, mock_scanner_class, db_session, mock_search_service, monkeypatch
+    ):
+        from sqlalchemy import event
+
+        from app.config import settings
+        monkeypatch.setattr(settings, "meilisearch_batch_size", 5)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            names = [f"f{i:02d}.txt" for i in range(30)]
+            for name in names:
+                (root / name).write_text(f"text of {name}")
+            mock_scanner = Mock()
+            mock_scanner.scan.return_value = [str(root / n) for n in names]
+            mock_scanner_class.return_value = mock_scanner
+            db_session.add(Source(
+                id="lookup_src", name="Lookup", root_path=str(root),
+                include_patterns=json.dumps(["**/*.txt"]), exclude_patterns=json.dumps([]),
+            ))
+            db_session.commit()
+
+            reads = []
+
+            def count_reads(conn, cursor, statement, *args):
+                if statement.lstrip().upper().startswith("SELECT") and "FROM indexed_files" in statement:
+                    reads.append(statement)
+
+            event.listen(db_session.bind, "before_cursor_execute", count_reads)
+            try:
+                stats = await IndexingService(db_session, mock_search_service).index_source("lookup_src")
+            finally:
+                event.remove(db_session.bind, "before_cursor_execute", count_reads)
+
+            assert stats.successful == 30
+            # one read loads the rows the run starts with, everything after comes from memory
+            assert len(reads) <= 1

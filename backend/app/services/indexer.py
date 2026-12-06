@@ -109,9 +109,11 @@ class IndexingService:
         """
         self.db = db
         self.search_service = search_service
-        # Rows added in this run. They stay unflushed so the writer lock isn't held for the
-        # whole scan, which means a lookup by path can't see them through the session.
-        self._pending_rows: dict[tuple[str, str], IndexedFile] = {}
+        # While a run is active, every indexed_files row it knows about, keyed by (source_id, path).
+        # Filled from the table when the run starts and added to as the run goes. A lookup by path
+        # against the table scans every row of the source once it's big (the planner uses the
+        # source_id index), so a run can't do one per file. None means no run is active.
+        self._run_rows: dict[tuple[str, str], IndexedFile] | None = None
 
     async def index_source(self, source_id: str, full: bool = False) -> IndexingStats:
         """Run index_source. The session keeps its loaded rows across the batch commits."""
@@ -123,6 +125,7 @@ class IndexingService:
             return await self._index_source(source_id, full)
         finally:
             self.db.expire_on_commit = previous
+            self._run_rows = None
 
     async def _index_source(self, source_id: str, full: bool = False) -> IndexingStats:
         """
@@ -165,8 +168,6 @@ class IndexingService:
         if needs_full_reindex(self.db, source_id):
             full = True
             logger.info(f"Source '{source.name}' needs a full reindex, running it in full")
-
-        self._pending_rows = {}
 
         # Full reindex: clear existing documents to handle migration or fix corruption
         if full:
@@ -220,6 +221,7 @@ class IndexingService:
 
             # Get previously indexed files for this source
             indexed_files_map = self._get_indexed_files_map(source_id)
+            self._run_rows = {(source_id, path): row for path, row in indexed_files_map.items()}
 
             # Process current files
             documents_to_index = []
@@ -679,11 +681,12 @@ class IndexingService:
                 status = "failed"
                 error = error or f"File access error: {str(e)}"
 
-        # A row added earlier in this run may not be flushed yet, so check our own map first.
-        # Flushing here would take SQLite's writer lock for the rest of the scan.
         key = (source_id, file_path)
-        indexed_file = self._pending_rows.get(key)
-        if indexed_file is None:
+        if self._run_rows is not None:
+            # a path the run hasn't seen has no row yet, so there's no need to ask the table
+            indexed_file = self._run_rows.get(key)
+        else:
+            # outside a run (single retry from the API), so the table is the only place to look
             stmt = select(IndexedFile).where(
                 IndexedFile.source_id == source_id, IndexedFile.path == file_path
             )
@@ -708,7 +711,8 @@ class IndexingService:
                 error_message=error,
             )
             self.db.add(indexed_file)
-            self._pending_rows[key] = indexed_file
+            if self._run_rows is not None:
+                self._run_rows[key] = indexed_file
 
     async def _remove_stale_document(self, source_id: str, file_path: str) -> None:
         """Drop the old index entry for a file that can no longer be indexed"""
