@@ -824,7 +824,7 @@ class TestCleanFailedFilesEndpoint:
         db_session.commit()
 
         index_documents = AsyncMock(return_value={})
-        monkeypatch.setattr("app.api.sources.meili_service.index_documents", index_documents)
+        monkeypatch.setattr("app.api.sources.meili_service.index_documents_confirmed", index_documents)
 
         response = client.post(f"/api/sources/{sample_source.id}/clear-stale")
 
@@ -948,7 +948,7 @@ class TestCleanFailedFilesEndpoint:
         db_session.commit()
 
         index_documents = AsyncMock(return_value={})
-        monkeypatch.setattr("app.api.sources.meili_service.index_documents", index_documents)
+        monkeypatch.setattr("app.api.sources.meili_service.index_documents_confirmed", index_documents)
 
         response = client.post(f"/api/sources/{sample_source.id}/clear-stale")
         assert response.status_code == 200

@@ -153,6 +153,8 @@ For one source:
 onesearch status documents
 ```
 
+It also says when a background reindex is still running, and shows the reason if the last one failed. The failure stays until the next reindex works.
+
 ### `onesearch health`
 
 Checks backend and Meilisearch health.

@@ -46,6 +46,16 @@ async def test_confirmed_index_and_delete_require_successful_tasks(connected_ser
 
 
 @pytest.mark.asyncio
+async def test_failed_index_task_reports_the_engine_reason(connected_service):
+    connected_service.index_documents = AsyncMock(return_value={"task_uid": 7})
+    connected_service.client.wait_for_task.return_value = SimpleNamespace(
+        status="failed", error={"message": "Document is too large"}
+    )
+    with pytest.raises(RuntimeError, match="indexing task failed: Document is too large"):
+        await connected_service.index_documents_confirmed([{"id": "x"}])
+
+
+@pytest.mark.asyncio
 async def test_confirmed_batch_delete_waits_for_one_successful_task(connected_service):
     connected_service.index.delete_documents.return_value = {"task_uid": 9}
     connected_service.client.wait_for_task.return_value = {"status": "succeeded"}

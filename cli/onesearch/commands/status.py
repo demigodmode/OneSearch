@@ -7,6 +7,7 @@ import json
 from datetime import datetime
 
 import click
+from rich.markup import escape
 from rich.table import Table
 
 from onesearch.api import APIError
@@ -76,6 +77,15 @@ def status(ctx: Context, source_id: str | None, as_json: bool):
 
             last_indexed = format_timestamp(result.get("last_indexed_at"))
             console.print(f"  Last Index: {last_indexed}")
+
+            if result.get("indexing"):
+                console.print("  [cyan]Reindex running now[/cyan]")
+            last_error = result.get("last_reindex_error")
+            if last_error:
+                failed_at = format_timestamp(last_error.get("at"))
+                console.print(
+                    f"  [red]Last reindex failed {failed_at}:[/red] {escape(last_error.get('message', ''))}"
+                )
 
             # Show failed files if any
             failed_files = result.get("failed_files", [])

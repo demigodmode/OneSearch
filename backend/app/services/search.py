@@ -34,6 +34,15 @@ SORTABLE_FIELDS = ["modified_at", "size_bytes", "basename"]
 HEALTH_TIMEOUT_SECONDS = 5
 # Searches, task polling and batch indexing requests share this budget.
 REQUEST_TIMEOUT_SECONDS = 30
+# Local indexing waits on whole batches, and a big batch on a busy engine can take minutes.
+INDEX_TASK_WAIT_MS = 5 * 60 * 1000
+
+
+def _engine_error(result: Any) -> str:
+    """The message Meilisearch put on a failed task, so the Status page can say why."""
+    error = result.get("error") if isinstance(result, dict) else getattr(result, "error", None)
+    message = error.get("message") if isinstance(error, dict) else getattr(error, "message", None)
+    return str(message or "no error message from Meilisearch")
 
 
 class MeilisearchService:
@@ -194,19 +203,27 @@ class MeilisearchService:
             logger.error(f"Failed to index documents: {e}")
             raise
 
-    async def index_documents_confirmed(self, documents: list[Any]) -> dict[str, Any]:
-        """Remote-agent safety boundary: wait for the queued Meili task to succeed."""
+    async def index_documents_confirmed(
+        self, documents: list[Any], timeout_ms: int = 30000
+    ) -> dict[str, Any]:
+        """Wait for the queued Meili task to succeed. Raises with the engine's reason if it didn't."""
         task = await self.index_documents(documents)
         task_id = task.get("task_uid") or task.get("taskUid")
-        if task_id is None or self.client is None:
+        if task_id is None:
             raise RuntimeError("index task confirmation unavailable")
-        result = await asyncio.to_thread(self.client.wait_for_task, task_id, timeout_in_ms=30000)
+        await self.wait_for_index_task(task_id, timeout_ms=timeout_ms)
+        return task
+
+    async def wait_for_index_task(self, task_uid: int, timeout_ms: int = 30000) -> None:
+        """Wait for a document task that was already submitted. Raises with the engine's reason on failure."""
+        if self.client is None:
+            raise RuntimeError("index task confirmation unavailable")
+        result = await asyncio.to_thread(self.client.wait_for_task, task_uid, timeout_in_ms=timeout_ms)
         status = (
             result.get("status") if isinstance(result, dict) else getattr(result, "status", None)
         )
         if status != "succeeded":
-            raise RuntimeError("Meilisearch indexing task failed")
-        return task
+            raise RuntimeError(f"Meilisearch indexing task failed: {_engine_error(result)}")
 
     async def delete_document(self, document_id: str) -> dict[str, Any]:
         """
@@ -284,7 +301,9 @@ class MeilisearchService:
             logger.error(f"Failed to delete documents: {e}")
             raise
 
-    async def delete_documents_by_filter_confirmed(self, filter_str: str) -> dict[str, Any]:
+    async def delete_documents_by_filter_confirmed(
+        self, filter_str: str, timeout_ms: int = 30000
+    ) -> dict[str, Any]:
         """Submit a filtered delete and WAIT for the task to succeed. Raises on failure."""
         if not self.index:
             raise RuntimeError("Index not initialized")
@@ -293,12 +312,14 @@ class MeilisearchService:
             task_id = task.get("task_uid")
         else:
             task_id = getattr(task, "task_uid", None)
-        result = await asyncio.to_thread(self.client.wait_for_task, task_id, timeout_in_ms=30000)
+        result = await asyncio.to_thread(self.client.wait_for_task, task_id, timeout_in_ms=timeout_ms)
         status_val = getattr(result, "status", None) or (
             result.get("status") if isinstance(result, dict) else None
         )
         if status_val != "succeeded":
-            raise RuntimeError(f"Meilisearch delete task did not succeed: {status_val}")
+            raise RuntimeError(
+                f"Meilisearch delete task did not succeed: {status_val} ({_engine_error(result)})"
+            )
         return result.__dict__ if hasattr(result, "__dict__") else dict(result)
 
     async def get_document(self, document_id: str) -> dict[str, Any] | None:

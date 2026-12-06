@@ -248,3 +248,46 @@ def test_deleting_a_source_forgets_its_reindex_error(client, db_session, local_s
 
     db_session.expire_all()
     assert "docs" not in reindex_errors(db_session)
+
+
+def test_deleting_a_source_is_refused_while_it_is_indexing(client, db_session, local_source, monkeypatch):
+    from app.services import source_cleanup
+
+    purged = []
+
+    async def fake_purge(source, db, scheduler=None):
+        purged.append(source.id)
+
+    monkeypatch.setattr(source_cleanup, "purge_source", fake_purge)
+    lock = get_source_lock("docs")
+    assert lock.acquire(blocking=False)
+    try:
+        response = client.delete("/api/sources/docs")
+    finally:
+        lock.release()
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Indexing in progress for source 'docs'. Try again when it finishes."
+    assert purged == []
+    db_session.expire_all()
+    assert db_session.get(Source, "docs") is not None
+
+
+def test_source_status_shows_the_indexing_flag_and_the_last_failure(client, local_source, dispatcher):
+    dispatcher.release.clear()
+    assert client.post("/api/sources/docs/reindex").status_code == 202
+    try:
+        body = client.get("/api/status/docs").json()
+        assert body["indexing"] is True
+        assert body["last_reindex_error"] is None
+    finally:
+        dispatcher.release.set()
+    wait_until_unlocked("docs")
+
+    dispatcher.error = FileNotFoundError("Root path does not exist: /data/gone")
+    assert client.post("/api/sources/docs/reindex").status_code == 202
+    wait_until_unlocked("docs")
+
+    body = client.get("/api/status/docs").json()
+    assert body["indexing"] is False
+    assert body["last_reindex_error"]["message"] == "Root path does not exist: /data/gone"

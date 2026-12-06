@@ -6,7 +6,7 @@ Monitor OneSearch system status. Status endpoints require authentication; the he
 
 - `GET /api/health` - API health check (no auth required)
 - `GET /api/status` - Overall indexing status
-- `GET /api/status/{source_id}` - Source-specific status
+- `GET /api/status/{source_id}` - Source-specific status (same fields as one entry of `/api/status`, including `indexing` and `last_reindex_error`)
 
 ## Status Response
 

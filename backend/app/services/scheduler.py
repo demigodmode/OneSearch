@@ -470,5 +470,9 @@ class SchedulerService:
             self.scheduler.remove_job(f"index-{source_id}")
         except Exception:
             pass
+        # A delete may be holding the lock while it purges. Dropping it then would let a new
+        # reindex get a fresh lock before the source row is gone.
         with _locks_lock:
-            _indexing_locks.pop(source_id, None)
+            lock = _indexing_locks.get(source_id)
+            if lock is not None and not lock.locked():
+                _indexing_locks.pop(source_id, None)
