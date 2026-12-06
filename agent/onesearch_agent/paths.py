@@ -287,6 +287,7 @@ def iter_confined_entries(
         with os.scandir(directory_fd) as entries:
             for entry in entries:
                 fd = -1
+                unreadable = None
                 try:
                     fd = os.open(
                         entry.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory_fd
@@ -303,18 +304,28 @@ def iter_confined_entries(
                     )
                 except OSError as error:
                     try:
-                        mode = os.stat(
-                            entry.name, dir_fd=directory_fd, follow_symlinks=False
-                        ).st_mode
+                        info = os.stat(entry.name, dir_fd=directory_fd, follow_symlinks=False)
                     except OSError:
-                        mode = 0
-                    if not stat.S_ISLNK(mode):
+                        info = None
+                    if info is None or stat.S_ISDIR(info.st_mode):
                         raise PathOutsideAllowedRoots(
                             "directory entry cannot be listed safely"
                         ) from error
+                    if stat.S_ISREG(info.st_mode):
+                        # Unreadable files are still listed; their extraction reports them as
+                        # failed files instead of stopping the whole scan.
+                        unreadable = SafeDirectoryEntry(
+                            f"{relative}/{entry.name}".strip("/"),
+                            entry.name,
+                            False,
+                            info.st_size,
+                            info.st_mtime_ns,
+                        )
                 finally:
                     if fd != -1:
                         os.close(fd)
+                if unreadable is not None:
+                    yield unreadable
     except OSError as error:
         raise PathOutsideAllowedRoots("path cannot be listed safely") from error
     finally:
