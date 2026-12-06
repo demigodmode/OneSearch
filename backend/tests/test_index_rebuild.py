@@ -4,6 +4,8 @@
 """Tests for rebuilding the search index when it has gone missing."""
 
 import json
+import sqlite3
+import threading
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -17,6 +19,7 @@ from app.config import settings
 from app.models import Agent, AgentJob, AppSetting, Base, IndexedFile, Source
 from app.services import index_rebuild
 from app.services.index_rebuild import (
+    GENERATION_KEY,
     STATE_KEY,
     IndexRebuildService,
     rebuild_status,
@@ -39,8 +42,9 @@ def v112_rejects_upgrade_task_type():
 class FakeSearch:
     def __init__(self, documents=0, upgrading_for=0, unreachable_for=0, connected=True,
                  upgrade_failed=False, task_query_errors=0, indexing_for=0, task_query_exc=None,
-                 task_query_always=None):
+                 task_query_always=None, generation=None):
         self.documents = documents
+        self.generation = generation
         self.upgrading_for = upgrading_for
         self.unreachable_for = unreachable_for
         self.upgrade_failed = upgrade_failed
@@ -80,6 +84,9 @@ class FakeSearch:
     def connect(self):
         self.index = object()
         return True
+
+    def index_generation(self):
+        return self.generation
 
 
 @pytest.fixture(autouse=True)
@@ -383,6 +390,105 @@ def test_a_resumed_rebuild_waits_for_meilisearch_before_dispatching(engine, db, 
     # nothing was marked done while the engine was down
     assert [c["source"] for c in dispatched] == ["photos"]
     assert dispatched[0]["completed_before"] == 1
+
+
+def test_a_replaced_index_with_an_upload_in_it_is_rebuilt(engine, db, dispatched):
+    add_source(db, "docs")
+    add_source(db, "photos")
+    db.add(AppSetting(key=GENERATION_KEY, value="gen-1"))
+    db.commit()
+
+    # the volume was replaced and an agent upload already landed in the new index
+    assert service(engine, FakeSearch(documents=1, generation="gen-2")).run_if_needed() is True
+
+    assert [c["source"] for c in dispatched] == ["docs", "photos"]
+    assert db.get(AppSetting, GENERATION_KEY).value == "gen-2"
+
+
+def test_a_checkpoint_from_another_index_starts_a_full_pass(engine, db, dispatched):
+    add_source(db, "docs")
+    add_source(db, "photos")
+    db.add(AppSetting(key=STATE_KEY, value=json.dumps({
+        "started_at": "2026-10-07T00:00:00+00:00", "total": 2, "pending": ["photos"], "generation": "gen-1",
+    })))
+    db.commit()
+
+    assert service(engine, FakeSearch(documents=0, generation="gen-2")).run_if_needed() is True
+
+    assert [c["source"] for c in dispatched] == ["docs", "photos"]
+    assert all(c["full"] for c in dispatched)
+
+
+def test_a_checkpoint_from_the_same_index_resumes_where_it_left_off(engine, db, dispatched):
+    add_source(db, "docs")
+    add_source(db, "photos")
+    add_source(db, "music")
+    db.add(AppSetting(key=STATE_KEY, value=json.dumps({
+        "started_at": "2026-10-07T00:00:00+00:00", "total": 3, "pending": ["photos", "music"],
+        "generation": "gen-1",
+    })))
+    db.commit()
+
+    assert service(engine, FakeSearch(documents=0, generation="gen-1")).run_if_needed() is True
+
+    assert [c["source"] for c in dispatched] == ["photos", "music"]
+
+
+def test_the_first_start_on_a_version_that_records_the_index_does_not_rebuild_a_populated_index(
+    engine, db, dispatched
+):
+    add_source(db, "docs")
+
+    assert service(engine, FakeSearch(documents=3, generation="gen-1")).run_if_needed() is False
+
+    assert dispatched == []
+    assert db.get(AppSetting, GENERATION_KEY).value == "gen-1"
+
+
+def test_a_competing_writer_holding_the_lock_past_the_timeout_does_not_stop_the_rebuild(tmp_path, monkeypatch):
+    path = tmp_path / "onesearch.db"
+    engine = create_engine(f"sqlite:///{path}", connect_args={"timeout": 0.1})
+    Base.metadata.create_all(engine)
+    setup = sessionmaker(bind=engine)()
+    add_source(setup, "docs")
+    add_source(setup, "photos")
+    setup.close()
+
+    competitor = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    released = threading.Event()
+    dispatched_sources = []
+
+    class CompetingWriterDispatcher:
+        def __init__(self, db, search):
+            pass
+
+        async def dispatch(self, source_id, reason, full=False):
+            dispatched_sources.append(source_id)
+            if source_id == "docs" and dispatched_sources.count("docs") == 1:
+                # hold the write lock for longer than the busy timeout, then let go
+                competitor.execute("BEGIN IMMEDIATE")
+
+                def release():
+                    competitor.execute("COMMIT")
+                    released.set()
+
+                threading.Timer(0.5, release).start()
+
+    monkeypatch.setattr(index_rebuild, "ScanDispatcher", CompetingWriterDispatcher)
+    try:
+        assert service(engine, FakeSearch(documents=0, generation="gen-1")).run_if_needed() is True
+    finally:
+        released.wait(5)
+        competitor.close()
+
+    assert released.is_set()
+    assert set(dispatched_sources) == {"docs", "photos"}
+    check = sessionmaker(bind=engine)()
+    try:
+        assert rebuild_status(check)["state"] == "idle"
+        assert reindex_errors(check) == {}
+    finally:
+        check.close()
 
 
 def test_one_source_failing_does_not_stop_the_rest(engine, db, dispatched):

@@ -157,6 +157,17 @@ class MeilisearchService:
         except Exception as e:
             logger.warning(f"Failed to configure index: {e}")
 
+    def index_generation(self) -> str | None:
+        """Meilisearch's createdAt for the index. It changes when the index is recreated."""
+        if self.client is None or self.index is None:
+            return None
+        try:
+            created = self.client.get_raw_index(INDEX_NAME).get("createdAt")
+        except Exception:
+            logger.warning("Could not read the search index's creation time")
+            return None
+        return created or None
+
     def health_check(self) -> dict[str, Any]:
         """
         Check Meilisearch health and return status

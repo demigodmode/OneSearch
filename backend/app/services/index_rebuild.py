@@ -19,6 +19,7 @@ from typing import Any
 
 from meilisearch.errors import MeilisearchApiError
 from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from ..config import legacy_meili_mode, settings
@@ -33,6 +34,8 @@ from .scheduler import get_source_lock, put_source_lock
 logger = logging.getLogger(__name__)
 
 STATE_KEY = "index_rebuild_state"
+# Meilisearch's createdAt for the index the database was last populated against
+GENERATION_KEY = "index_generation"
 TERMINAL_JOB_STATUSES = ("completed", "failed", "cancelled")
 IDLE = {
     "state": "idle",
@@ -68,6 +71,30 @@ def _save_state(db: Session, state: dict[str, Any] | None) -> None:
     else:
         row.value = json.dumps(state)
     db.commit()
+
+
+def _stored_generation(db: Session) -> str | None:
+    row = db.get(AppSetting, GENERATION_KEY)
+    return row.value if row is not None else None
+
+
+def _save_generation(db: Session, generation: str | None) -> None:
+    if generation is None:
+        return
+    row = db.get(AppSetting, GENERATION_KEY)
+    if row is None:
+        db.add(AppSetting(key=GENERATION_KEY, value=generation))
+    else:
+        row.value = generation
+    db.commit()
+
+
+def _is_busy(error: BaseException) -> bool:
+    """A write lock another connection is holding. Transient, so the rebuild waits it out."""
+    if not isinstance(error, OperationalError):
+        return False
+    message = str(error).lower()
+    return "database is locked" in message or "database is busy" in message
 
 
 def has_indexed_files(db: Session) -> bool:
@@ -210,10 +237,21 @@ class IndexRebuildService:
         self._thread.start()
 
     def _guarded_run(self) -> None:
-        try:
-            self.run_if_needed()
-        except Exception:
-            logger.exception("Index rebuild check failed")
+        attempt = 0
+        while True:
+            try:
+                self.run_if_needed()
+                return
+            except OperationalError as error:
+                if not _is_busy(error):
+                    logger.exception("Index rebuild check failed")
+                    return
+                logger.warning("The database is busy, checking the index rebuild again")
+                self._backoff(attempt)
+                attempt += 1
+            except Exception:
+                logger.exception("Index rebuild check failed")
+                return
 
     def run_if_needed(self) -> bool:
         """Resume an unfinished rebuild, or start one if the index is empty. True if it ran."""
@@ -224,13 +262,30 @@ class IndexRebuildService:
             health = self._wait_for_index(db)
             if health is None:
                 return False
+            # None when Meilisearch won't say, and then the generation can't be compared
+            generation = self._search.index_generation()
 
             state = _load_state(db)
+            if state is not None and generation is not None and state.get("generation") != generation:
+                # the checkpoint's sources were done against an index that has since been replaced
+                logger.warning("The saved rebuild was for a different search index. Starting it over.")
+                state = None
+                replaced = True
+            else:
+                replaced = False
+
             if state is None:
-                if not index_is_empty(health):
-                    return False
                 source_ids = list(db.scalars(select(Source.id).order_by(Source.created_at)))
-                if not source_ids:
+                stored = _stored_generation(db)
+                index_changed = generation is not None and stored is not None and stored != generation
+                needed = bool(source_ids) and (
+                    replaced
+                    or index_is_empty(health)
+                    or (index_changed and has_indexed_files(db))
+                )
+                if not needed:
+                    # the index is populated and nothing is missing, so this is the one to keep
+                    _save_generation(db, generation)
                     return False
                 state = {
                     "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -241,34 +296,64 @@ class IndexRebuildService:
                     "existing_jobs": list(db.scalars(
                         select(AgentJob.id).where(AgentJob.kind == "scan", AgentJob.active_key.is_not(None))
                     )),
+                    "generation": generation,
                 }
                 _save_state(db, state)
                 logger.warning(
-                    "The search index is empty but %d source(s) were indexed before. Rebuilding it.",
+                    "The search index is missing or was replaced, but %d source(s) were indexed before. "
+                    "Rebuilding it.",
                     len(source_ids),
                 )
             else:
                 logger.info("Resuming search index rebuild, %d source(s) left", len(state["pending"]))
 
-            # A waiting source counts as done only once its full reindex finishes, so the
-            # loop keeps going until nothing is pending and nothing is waiting.
-            while state["pending"] or state["waiting"]:
-                if state["pending"]:
-                    source_id = state["pending"][0]
-                    waiting = self._reindex(db, source_id)
-                    state["pending"] = state["pending"][1:]
-                    if waiting is not None:
-                        state["waiting"].append(waiting)
-                    _save_state(db, state)
-                self._check_waiting(db, state)
-                _save_state(db, state)
-                if not state["pending"] and state["waiting"]:
-                    self._pause()
+            self._run_steps(db, state)
+            _save_generation(db, generation)
             _save_state(db, None)
             logger.info("Search index rebuild finished")
             return True
         finally:
             db.close()
+
+    def _run_steps(self, db: Session, state: dict[str, Any]) -> None:
+        """
+        Works through the checkpoint until nothing is pending or waiting. When SQLite is busy
+        the step is rolled back, the saved checkpoint is read again and the step runs over.
+        """
+        busy_retries = 0
+        reload = False
+        # A waiting source counts as done only once its full reindex finishes, so the
+        # loop keeps going until nothing is pending and nothing is waiting.
+        while state["pending"] or state["waiting"]:
+            try:
+                if reload:
+                    saved = _load_state(db)
+                    if saved is not None:
+                        state = saved
+                    reload = False
+                self._step(db, state)
+                busy_retries = 0
+            except OperationalError as error:
+                if not _is_busy(error):
+                    raise
+                db.rollback()
+                reload = True
+                logger.warning("The database is busy, retrying the rebuild step from the saved checkpoint")
+                self._backoff(busy_retries)
+                busy_retries += 1
+
+    def _step(self, db: Session, state: dict[str, Any]) -> None:
+        if state["pending"]:
+            source_id = state["pending"][0]
+            waiting = self._reindex(db, source_id)
+            state["pending"] = state["pending"][1:]
+            if waiting is not None:
+                state["waiting"].append(waiting)
+            _save_state(db, state)
+        self._check_waiting(db, state)
+        _save_state(db, state)
+        if not state["pending"] and state["waiting"]:
+            self._pause()
 
     def _wait_for_index(self, db: Session) -> dict[str, Any] | None:
         """
@@ -341,6 +426,8 @@ class IndexRebuildService:
             logger.info("Rebuilt search index for source '%s'", source_id)
         except Exception as error:
             db.rollback()
+            if _is_busy(error):
+                raise
             logger.exception("Rebuilding source '%s' failed, moving on", source_id)
             record_reindex_error(db, source_id, error)
         finally:
@@ -358,6 +445,8 @@ class IndexRebuildService:
             return {"source_id": source_id, "agent_id": agent_id, "job_id": None}
         except Exception as error:
             db.rollback()
+            if _is_busy(error):
+                raise
             logger.exception("Queueing a rebuild for remote source '%s' failed, moving on", source_id)
             record_reindex_error(db, source_id, error)
             return None
@@ -414,6 +503,8 @@ class IndexRebuildService:
             return entry
         except Exception as error:
             db.rollback()
+            if _is_busy(error):
+                raise
             logger.exception("Retrying the rebuild for remote source '%s' failed", source_id)
             record_reindex_error(db, source_id, error)
             return None
