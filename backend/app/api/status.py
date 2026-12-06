@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from ..config import legacy_meili_mode
 from ..db.database import get_db
-from ..models import User
+from ..models import Source, User
 from ..services.indexer import IndexingService
 from ..services.scheduler import get_source_lock
 from ..services.search import SearchService, meili_service
@@ -24,6 +24,15 @@ from .auth import require_admin, require_signed_in
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api", tags=["status"])
+
+
+def _with_run_state(source, source_status: dict, errors: dict) -> dict:
+    """Add the live run flag and the last background failure. Shared by both status endpoints."""
+    source_status["indexing"] = (
+        getattr(source, "location_type", "local") != "agent" and get_source_lock(source.id).locked()
+    )
+    source_status["last_reindex_error"] = errors.get(source.id)
+    return source_status
 
 
 @router.get("/index-rebuild")
@@ -53,7 +62,6 @@ async def get_status(db: Session = Depends(get_db), current_user: User = Depends
 
     # Get all sources
     from sqlalchemy import select
-    from ..models import Source
 
     stmt = select(Source).order_by(Source.created_at.desc())
     sources = db.execute(stmt).scalars().all()
@@ -63,14 +71,9 @@ async def get_status(db: Session = Depends(get_db), current_user: User = Depends
     status_list = []
     for source in sources:
         try:
-            source_status = indexing_service.get_source_status(source.id)
-            # agent sources run elsewhere, their lock is never taken here
-            source_status["indexing"] = (
-                getattr(source, "location_type", "local") != "agent"
-                and get_source_lock(source.id).locked()
+            status_list.append(
+                _with_run_state(source, indexing_service.get_source_status(source.id), errors)
             )
-            source_status["last_reindex_error"] = errors.get(source.id)
-            status_list.append(source_status)
         except Exception:
             logger.exception("Failed to get status for source %s", source.id)
             # Return partial status even if one fails, without exposing internals.
@@ -117,7 +120,8 @@ async def get_source_status(source_id: str, db: Session = Depends(get_db), curre
 
     try:
         source_status = indexing_service.get_source_status(source_id)
-        return source_status
+        source = db.get(Source, source_id)
+        return _with_run_state(source, source_status, reindex_errors(db))
     except ValueError as e:
         # Source not found
         raise HTTPException(

@@ -226,7 +226,7 @@ Returns `409 Conflict` if the source is already being indexed (either by a manua
 
 ## Delete
 
-`DELETE /api/sources/{id}` returns `204` with no body, or `404` if the source doesn't exist. If the documents can't be removed from the search index it returns `502` and leaves the source in place, so you can try again.
+`DELETE /api/sources/{id}` returns `204` with no body, or `404` if the source doesn't exist. If the documents can't be removed from the search index it returns `502` and leaves the source in place, so you can try again. While the source is being indexed it returns `409` and leaves the source alone. Wait for the run to finish, then delete again.
 
 ## Clean failed files
 
