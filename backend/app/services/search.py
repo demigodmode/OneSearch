@@ -7,6 +7,7 @@ Meilisearch client wrapper and document indexing
 
 import asyncio
 import logging
+import time
 from typing import Any
 
 import meilisearch
@@ -36,6 +37,8 @@ HEALTH_TIMEOUT_SECONDS = 5
 REQUEST_TIMEOUT_SECONDS = 30
 # Local indexing waits on whole batches, and a big batch on a busy engine can take minutes.
 INDEX_TASK_WAIT_MS = 5 * 60 * 1000
+# A request that finds no index retries the connection, but not more often than this.
+RECONNECT_COOLDOWN_SECONDS = 10
 
 
 def _engine_error(result: Any) -> str:
@@ -57,6 +60,7 @@ class MeilisearchService:
         self.client: Client | None = None
         self.health_client: Client | None = None
         self.index: Index | None = None
+        self._last_connect_attempt: float | None = None
 
     def connect(self) -> bool:
         """
@@ -98,6 +102,20 @@ class MeilisearchService:
         except Exception as e:
             logger.error(f"Failed to connect to Meilisearch: {e}")
             return False
+
+    async def _ensure_index(self) -> None:
+        """
+        Connect on first use if the startup connection never got through. A fresh install
+        has nothing to rebuild, so nothing else would retry it. Raises if still unavailable.
+        """
+        if self.index is None:
+            now = time.monotonic()
+            last = self._last_connect_attempt
+            if last is None or now - last >= RECONNECT_COOLDOWN_SECONDS:
+                self._last_connect_attempt = now
+                await asyncio.to_thread(self.connect)
+        if self.index is None:
+            raise RuntimeError("Index not initialized")
 
     def _configure_index(self):
         """Configure index settings (searchable, filterable fields)"""
@@ -180,8 +198,7 @@ class MeilisearchService:
         Returns:
             dict: Task information from Meilisearch
         """
-        if not self.index:
-            raise RuntimeError("Index not initialized")
+        await self._ensure_index()
 
         try:
             # Convert Document objects to dicts if needed
@@ -235,8 +252,7 @@ class MeilisearchService:
         Returns:
             dict: Task information
         """
-        if not self.index:
-            raise RuntimeError("Index not initialized")
+        await self._ensure_index()
 
         try:
             # Run blocking HTTP call in thread pool
@@ -262,8 +278,7 @@ class MeilisearchService:
         return task
 
     async def delete_documents_confirmed(self, document_ids: list[str]) -> dict[str, Any]:
-        if not self.index:
-            raise RuntimeError("Index not initialized")
+        await self._ensure_index()
         task = await asyncio.to_thread(self.index.delete_documents, document_ids)
         task_id = (
             task.get("task_uid") if isinstance(task, dict) else getattr(task, "task_uid", None)
@@ -288,8 +303,7 @@ class MeilisearchService:
         Returns:
             dict: Task information
         """
-        if not self.index:
-            raise RuntimeError("Index not initialized")
+        await self._ensure_index()
 
         try:
             # Run blocking HTTP call in thread pool
@@ -305,8 +319,7 @@ class MeilisearchService:
         self, filter_str: str, timeout_ms: int = 30000
     ) -> dict[str, Any]:
         """Submit a filtered delete and WAIT for the task to succeed. Raises on failure."""
-        if not self.index:
-            raise RuntimeError("Index not initialized")
+        await self._ensure_index()
         task = await asyncio.to_thread(self.index.delete_documents, filter=filter_str)
         if isinstance(task, dict):
             task_id = task.get("task_uid")
@@ -332,8 +345,7 @@ class MeilisearchService:
         Returns:
             dict: Document data or None if not found
         """
-        if not self.index:
-            raise RuntimeError("Index not initialized")
+        await self._ensure_index()
 
         try:
             # Run blocking HTTP call in thread pool
@@ -370,8 +382,7 @@ class MeilisearchService:
         Returns:
             dict: Search results with hits, query time, etc.
         """
-        if not self.index:
-            raise RuntimeError("Index not initialized")
+        await self._ensure_index()
 
         try:
             opts: dict[str, Any] = {
