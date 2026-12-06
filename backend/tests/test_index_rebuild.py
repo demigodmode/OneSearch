@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
+from meilisearch.errors import MeilisearchApiError
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -15,33 +16,48 @@ from sqlalchemy.pool import StaticPool
 from app.config import settings
 from app.models import Agent, AgentJob, AppSetting, Base, IndexedFile, Source
 from app.services import index_rebuild
-from app.services.reindex_errors import reindex_errors
 from app.services.index_rebuild import (
     STATE_KEY,
     IndexRebuildService,
     rebuild_status,
     start_index_rebuild_if_enabled,
 )
+from app.services.reindex_errors import reindex_errors
 from app.services.scheduler import get_source_lock
+
+
+def meili_api_error(code, status_code=400):
+    body = {"message": f"fake {code}", "code": code, "type": "invalid_request"}
+    return MeilisearchApiError("error", SimpleNamespace(status_code=status_code, text=json.dumps(body)))
+
+
+def v112_rejects_upgrade_task_type():
+    # what a v1.12 engine answers to types=upgradeDatabase, checked against a live 1.12.8
+    return meili_api_error("invalid_task_types")
 
 
 class FakeSearch:
     def __init__(self, documents=0, upgrading_for=0, unreachable_for=0, connected=True,
-                 upgrade_failed=False, task_query_errors=0, indexing_for=0):
+                 upgrade_failed=False, task_query_errors=0, indexing_for=0, task_query_exc=None,
+                 task_query_always=None):
         self.documents = documents
         self.upgrading_for = upgrading_for
         self.unreachable_for = unreachable_for
         self.upgrade_failed = upgrade_failed
         self.task_query_errors = task_query_errors
+        self.task_query_exc = task_query_exc
+        self.task_query_always = task_query_always
         self.indexing_for = indexing_for
         self.index = object() if connected else None
         self.client = SimpleNamespace(get_tasks=self._get_tasks)
 
     def _get_tasks(self, params):
         assert params["types"] == ["upgradeDatabase"]
+        if self.task_query_always is not None:
+            raise self.task_query_always
         if self.task_query_errors > 0:
             self.task_query_errors -= 1
-            raise RuntimeError("tasks endpoint is down")
+            raise self.task_query_exc or RuntimeError("tasks endpoint is down")
         if self.upgrading_for > 0:
             self.upgrading_for -= 1
             return {"results": [{"status": "processing"}]}
@@ -262,6 +278,23 @@ def test_a_failed_upgrade_is_reported_to_admins(engine, db, dispatched):
     assert "restart" in flag["action"].lower()
 
 
+@pytest.mark.parametrize("legacy, auto_rebuild, expected, not_expected", [
+    (False, True, "restart onesearch", "container"),
+    (False, False, "full reindex", "container"),
+    (True, True, "restart the meilisearch container", "restart onesearch"),
+    (True, False, "full reindex", "restart onesearch"),
+])
+def test_the_upgrade_failure_action_matches_the_setup(monkeypatch, engine, legacy, auto_rebuild, expected, not_expected):
+    monkeypatch.setattr(index_rebuild, "legacy_meili_mode", lambda: legacy)
+    monkeypatch.setattr(settings, "index_auto_rebuild", auto_rebuild)
+
+    action = index_rebuild.index_upgrade_failure(FakeSearch(upgrade_failed=True))["action"].lower()
+
+    assert expected in action
+    assert not_expected not in action
+    assert ("rebuilds the index" in action) is auto_rebuild
+
+
 def test_no_upgrade_failure_is_reported_when_the_upgrade_is_fine(engine, db, dispatched):
     assert index_rebuild.index_upgrade_failure(FakeSearch(documents=3)) is None
 
@@ -275,6 +308,34 @@ def test_an_upgrade_task_query_error_is_retried_not_taken_as_no_upgrade(engine, 
 
     assert [c["source"] for c in dispatched] == ["docs"]
     assert search.task_query_errors == 0
+
+
+def test_a_v112_engine_is_not_held_back_by_the_upgrade_task_query(engine, db, dispatched):
+    add_source(db, "docs")
+    # v1.12 has no upgradeDatabase task kind, so every check gets this answer
+    search = FakeSearch(documents=0, task_query_always=v112_rejects_upgrade_task_type())
+
+    assert service(engine, search).run_if_needed() is True
+
+    assert [call["source"] for call in dispatched] == ["docs"]
+
+
+def test_a_v112_engine_has_no_upgrade_failure_to_report(engine, db, dispatched):
+    assert index_rebuild.index_upgrade_failure(
+        FakeSearch(documents=3, task_query_always=v112_rejects_upgrade_task_type())
+    ) is None
+
+
+def test_an_auth_error_on_the_upgrade_task_query_is_still_retried(engine, db, dispatched):
+    add_source(db, "docs")
+    search = FakeSearch(
+        documents=0, task_query_errors=2, task_query_exc=meili_api_error("invalid_api_key", 403)
+    )
+
+    assert service(engine, search).run_if_needed() is True
+
+    assert search.task_query_errors == 0
+    assert [call["source"] for call in dispatched] == ["docs"]
 
 
 def test_a_busy_but_empty_first_sample_is_looked_at_again(engine, db, dispatched):

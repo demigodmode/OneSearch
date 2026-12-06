@@ -36,13 +36,14 @@ def reindex_errors(db: Session) -> dict[str, dict[str, Any]]:
     return errors if isinstance(errors, dict) else {}
 
 
-def _save(db: Session, errors: dict[str, dict[str, Any]]) -> None:
+def _save(db: Session, errors: dict[str, dict[str, Any]], *, commit: bool = True) -> None:
     row = db.get(AppSetting, KEY)
     if row is None:
         db.add(AppSetting(key=KEY, value=json.dumps(errors)))
     else:
         row.value = json.dumps(errors)
-    db.commit()
+    if commit:
+        db.commit()
 
 
 def record_reindex_error(db: Session, source_id: str, error: BaseException) -> None:
@@ -62,14 +63,19 @@ def record_reindex_error(db: Session, source_id: str, error: BaseException) -> N
         logger.exception("Could not save the reindex error for source '%s'", source_id)
 
 
-def clear_reindex_error(db: Session, source_id: str) -> None:
-    """Forget an earlier failure once a reindex of the source succeeds. Never raises."""
+def clear_reindex_error(db: Session, source_id: str, *, commit: bool = True) -> None:
+    """Forget an earlier failure once a reindex of the source succeeds. Never raises.
+
+    With commit=False the caller's transaction still owns the write, so it lands
+    together with the job completion it belongs to.
+    """
     try:
         with _write_lock:
-            db.expire_all()
+            if commit:
+                db.expire_all()
             errors = reindex_errors(db)
             if errors.pop(source_id, None) is not None:
-                _save(db, errors)
+                _save(db, errors, commit=commit)
     except Exception:
         db.rollback()
         logger.exception("Could not clear the reindex error for source '%s'", source_id)

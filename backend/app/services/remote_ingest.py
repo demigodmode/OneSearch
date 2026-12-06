@@ -36,6 +36,7 @@ from ..models import (
 from ..schemas import Document
 from .agent_jobs import AgentJobService, JobConflict
 from .preview_assets import app_data_preview_directory, delete_preview
+from .reindex_errors import clear_reindex_error
 
 
 def canonical_remote_path(path: str) -> str:
@@ -599,6 +600,7 @@ class RemoteIngestService:
             )
             self.db.delete(row)
         self.db.flush()
+        clear_reindex_error(self.db, parent.source_id, commit=False)
         return "completed"
 
     def enqueue_staged_server_extractions(
@@ -683,3 +685,4 @@ class RemoteIngestService:
             )
             self.db.delete(row)
         self.db.flush()
+        clear_reindex_error(self.db, job.source_id, commit=False)

@@ -19,6 +19,7 @@ from sqlalchemy import select
 
 from app.models import Agent, AgentBatch, IndexedFile, Source
 from app.services.agent_jobs import AgentJobService, JobConflict
+from app.services.reindex_errors import record_reindex_error, reindex_errors
 from app.services.remote_ingest import (
     RemoteIngestService,
     canonical_remote_path,
@@ -254,6 +255,20 @@ async def test_v3_confirmed_delete_failure_rolls_back_completion_guard(remote_jo
     assert db.scalar(select(IndexedFile).where(IndexedFile.path == "old.txt")) is not None
     restored = db.get(type(job), job.id)
     assert restored.status == "claimed" and restored.completed_at is None
+
+
+@pytest.mark.asyncio
+async def test_a_successful_manual_full_scan_clears_the_error_from_a_failed_rebuild(remote_job):
+    db, lease, job = remote_job
+    record_reindex_error(db, "s", RuntimeError("agent could not read the share"))
+    service = RemoteIngestService(db, Search())
+    _settle_page(service, lease, job, files=[])
+
+    await service.reconcile_completion("a", job.id, lease.lease_token)
+    db.commit()
+
+    assert job.status == "completed"
+    assert "s" not in reindex_errors(db)
 
 
 @pytest.mark.asyncio

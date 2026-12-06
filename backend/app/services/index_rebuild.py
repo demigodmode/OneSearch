@@ -17,17 +17,18 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
+from meilisearch.errors import MeilisearchApiError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
-from ..config import settings
+from ..config import legacy_meili_mode, settings
 from ..models import Agent, AgentJob, AppSetting, IndexedFile, Source
 from .agent_auth import effective_agent_status
 from .agent_jobs import AgentJobService
 from .app_settings import AppSettingsService
-from .scan_dispatcher import AgentUnavailableError, RemoteAgentsDisabledError, ScanDispatcher
 from .reindex_errors import clear_reindex_error, record_reindex_error
-from .scheduler import get_source_lock
+from .scan_dispatcher import AgentUnavailableError, RemoteAgentsDisabledError, ScanDispatcher
+from .scheduler import get_source_lock, put_source_lock
 
 logger = logging.getLogger(__name__)
 
@@ -78,10 +79,19 @@ def index_is_empty(health: dict[str, Any]) -> bool:
     return health.get("document_count", 0) == 0 and not health.get("is_indexing", False)
 
 
-UPGRADE_ACTION = (
-    "Restart OneSearch so Meilisearch runs the upgrade again. If it keeps failing, stop the "
-    "stack, delete the search index volume, and OneSearch will rebuild the index from your sources."
-)
+def upgrade_failure_action() -> str:
+    """What an admin does next. Recovery is manual, so this has to match the setup."""
+    if legacy_meili_mode():
+        first = "Restart the Meilisearch container, not OneSearch, so it tries the upgrade again. "
+        fallback = "If it fails again, stop Meilisearch, delete its index volume and start it again. "
+    else:
+        first = "Restart OneSearch so Meilisearch tries the upgrade again. "
+        fallback = "If it fails again, stop OneSearch, delete the search index volume and start it again. "
+    if settings.index_auto_rebuild:
+        tail = "OneSearch then rebuilds the index from your sources on its own."
+    else:
+        tail = "INDEX_AUTO_REBUILD is off, so run Full reindex on each source once it's back."
+    return first + fallback + tail
 
 
 def _field(item: Any, key: str) -> Any:
@@ -95,6 +105,11 @@ def _upgrade_state(search_service) -> tuple[str, Any]:
     """
     try:
         tasks = search_service.client.get_tasks({"types": ["upgradeDatabase"], "limit": 20})
+    except MeilisearchApiError as error:
+        # v1.12 has no upgradeDatabase task kind and rejects the filter, so it has no upgrade to wait on
+        if error.code == "invalid_task_types":
+            return "clear", None
+        return "unknown", None
     except Exception:
         return "unknown", None
     results = tasks.get("results") if isinstance(tasks, dict) else getattr(tasks, "results", None)
@@ -117,7 +132,7 @@ def index_upgrade_failure(search_service) -> dict[str, Any] | None:
     return {
         "task_uid": _field(task, "uid"),
         "message": message or "Meilisearch could not finish upgrading its index",
-        "action": UPGRADE_ACTION,
+        "action": upgrade_failure_action(),
     }
 
 
@@ -281,7 +296,7 @@ class IndexRebuildService:
                         reported_failure = uid
                         logger.error(
                             "Meilisearch's in-place upgrade failed (task %s). The index is not "
-                            "rebuilt until it is fixed. %s", uid, UPGRADE_ACTION,
+                            "rebuilt until it is fixed. %s", uid, upgrade_failure_action(),
                         )
                 elif state == "clear":
                     # zero documents while indexing isn't a reading yet, so look again
@@ -330,6 +345,7 @@ class IndexRebuildService:
             record_reindex_error(db, source_id, error)
         finally:
             lock.release()
+            put_source_lock(source_id)
         return None
 
     def _queue_remote(self, db: Session, source_id: str, agent_id: str | None) -> dict[str, Any] | None:

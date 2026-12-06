@@ -75,6 +75,13 @@ Nothing to set up. Pull the new image and restart as usual.
 
 If that conversion fails, OneSearch deletes the old index and rebuilds it from your sources by itself. While it runs, everyone sees a banner saying search results are incomplete, with a count of sources done. Sources on a remote agent that's offline wait until the agent is back. Once only those are left, the banner goes away and admins see a note on the Status page listing them. You can turn the automatic rebuild off with `INDEX_AUTO_REBUILD=false`, see [Environment variables](../configuration/environment-variables.md).
 
+If the conversion fails and the rebuild doesn't start, the Status page shows the failed upgrade and what to do. Recovery is manual:
+
+- **Default setup (managed Meilisearch):** restart OneSearch. If it fails again, stop the stack, delete the search index volume and start it again.
+- **Two-container setup:** restart the Meilisearch container, not OneSearch. If it fails again, stop the stack, delete the `meilisearch_data` volume and start it again.
+
+After the index volume is gone, OneSearch rebuilds the index by itself if `INDEX_AUTO_REBUILD` is on. If it's off, run a **Full reindex** on each source.
+
 The image is bigger than before, because the new Meilisearch binary is.
 
 Once 1.9.0 has converted the index, an older OneSearch can't read it and won't start at all, so the whole app is down, not just search. If you need to go back to 1.8.x, stop OneSearch, delete the index volume, start the older image, then run a **Full reindex** on each source:
