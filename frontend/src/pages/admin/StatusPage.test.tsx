@@ -5,16 +5,17 @@ import { render, screen } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { describe, expect, it, vi } from 'vitest'
 import StatusPage from './StatusPage'
-import type { SourceStatus, WaitingForAgentSource } from '@/types/api'
+import type { IndexUpgradeFailure, SourceStatus, WaitingForAgentSource } from '@/types/api'
 
 let mockSources: SourceStatus[] = []
 let mockLegacyMode = false
 let mockIndexEmpty = false
 let mockWaiting: WaitingForAgentSource[] = []
+let mockUpgradeFailure: IndexUpgradeFailure | null = null
 vi.mock('@/hooks/useApi', () => ({
   useHealth: () => ({ data: undefined, isLoading: false, error: null }),
   useStatus: () => ({
-    data: { sources: mockSources, legacy_mode: mockLegacyMode, index_empty_without_rebuild: mockIndexEmpty, waiting_for_agents: mockWaiting },
+    data: { sources: mockSources, legacy_mode: mockLegacyMode, index_empty_without_rebuild: mockIndexEmpty, waiting_for_agents: mockWaiting, index_upgrade_failure: mockUpgradeFailure },
     isLoading: false,
     error: null,
   }),
@@ -110,6 +111,32 @@ describe('StatusPage empty index note', () => {
     mockIndexEmpty = false
     renderStatus()
     expect(screen.queryByText(/search index is empty/i)).not.toBeInTheDocument()
+  })
+})
+
+describe('StatusPage upgrade failure note', () => {
+  it('tells admins the in-place upgrade failed and what to do', () => {
+    mockSources = []
+    mockLegacyMode = false
+    mockIndexEmpty = false
+    mockWaiting = []
+    mockUpgradeFailure = {
+      task_uid: 7,
+      message: 'upgrade broke',
+      action: 'Restart OneSearch so Meilisearch runs the upgrade again.',
+    }
+    renderStatus()
+    const note = screen.getByRole('note')
+    expect(note).toHaveTextContent(/in-place upgrade failed/i)
+    expect(note).toHaveTextContent('upgrade broke')
+    expect(note).toHaveTextContent(/restart onesearch/i)
+    mockUpgradeFailure = null
+  })
+
+  it('hides the note when the upgrade is fine', () => {
+    mockUpgradeFailure = null
+    renderStatus()
+    expect(screen.queryByText(/in-place upgrade failed/i)).not.toBeInTheDocument()
   })
 })
 

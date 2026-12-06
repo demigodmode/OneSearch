@@ -26,18 +26,27 @@ from app.services.scheduler import get_source_lock
 
 
 class FakeSearch:
-    def __init__(self, documents=0, upgrading_for=0, unreachable_for=0, connected=True):
+    def __init__(self, documents=0, upgrading_for=0, unreachable_for=0, connected=True,
+                 upgrade_failed=False, task_query_errors=0, indexing_for=0):
         self.documents = documents
         self.upgrading_for = upgrading_for
         self.unreachable_for = unreachable_for
+        self.upgrade_failed = upgrade_failed
+        self.task_query_errors = task_query_errors
+        self.indexing_for = indexing_for
         self.index = object() if connected else None
         self.client = SimpleNamespace(get_tasks=self._get_tasks)
 
     def _get_tasks(self, params):
         assert params["types"] == ["upgradeDatabase"]
+        if self.task_query_errors > 0:
+            self.task_query_errors -= 1
+            raise RuntimeError("tasks endpoint is down")
         if self.upgrading_for > 0:
             self.upgrading_for -= 1
             return {"results": [{"status": "processing"}]}
+        if self.upgrade_failed:
+            return {"results": [{"uid": 7, "status": "failed", "error": {"message": "upgrade broke"}}]}
         return {"results": []}
 
     def health_check(self):
@@ -46,11 +55,21 @@ class FakeSearch:
             return {"status": "error", "error": "Meilisearch health check failed"}
         # like the real service: counts only come back once the index is set up
         documents = self.documents if self.index is not None else 0
-        return {"status": "available", "document_count": documents, "is_indexing": False}
+        indexing = False
+        if self.indexing_for > 0:
+            self.indexing_for -= 1
+            indexing = True
+        return {"status": "available", "document_count": documents, "is_indexing": indexing}
 
     def connect(self):
         self.index = object()
         return True
+
+
+@pytest.fixture(autouse=True)
+def auto_rebuild_on(monkeypatch):
+    # conftest turns it off for the whole suite; these tests are about the rebuild itself
+    monkeypatch.setattr(settings, "index_auto_rebuild", True)
 
 
 @pytest.fixture
@@ -108,7 +127,7 @@ def dispatched(monkeypatch, engine):
 
 
 def service(engine, search, **kwargs):
-    return IndexRebuildService(engine, search, poll_seconds=0, wait_seconds=1, **kwargs)
+    return IndexRebuildService(engine, search, poll_seconds=0, **kwargs)
 
 
 def test_an_empty_index_with_previously_indexed_files_is_rebuilt(engine, db, dispatched):
@@ -190,12 +209,82 @@ def test_it_waits_for_meilisearch_to_come_up(engine, db, dispatched):
     assert [c["source"] for c in dispatched] == ["docs"]
 
 
-def test_it_gives_up_when_meilisearch_never_comes_up(engine, db, dispatched):
+def test_it_keeps_retrying_past_the_old_ten_minute_limit(engine, db, dispatched):
     add_source(db, "docs")
+    # far more polls than the old 600 s deadline allowed
+    search = FakeSearch(documents=0, unreachable_for=5000)
 
-    assert service(engine, FakeSearch(unreachable_for=float("inf"))).run_if_needed() is False
+    assert service(engine, search).run_if_needed() is True
+
+    assert [c["source"] for c in dispatched] == ["docs"]
+
+
+def test_a_saved_rebuild_keeps_retrying_when_meilisearch_is_slow_to_come_back(engine, db, dispatched):
+    add_source(db, "photos")
+    db.add(AppSetting(key=STATE_KEY, value=json.dumps(
+        {"started_at": "2026-10-07T00:00:00+00:00", "total": 1, "pending": ["photos"]}
+    )))
+    db.commit()
+
+    assert service(engine, FakeSearch(documents=40, unreachable_for=5000)).run_if_needed() is True
+
+    assert [c["source"] for c in dispatched] == ["photos"]
+
+
+def test_an_engine_with_a_failed_upgrade_is_not_rebuilt_against(engine, db, dispatched):
+    add_source(db, "docs")
+    search = FakeSearch(documents=0, upgrade_failed=True)
+
+    class HoldingService(IndexRebuildService):
+        polls = 0
+
+        def _backoff(self, attempt):
+            # the failed task stays failed, so this is where the worker sits; stop after a few
+            self.polls += 1
+            if self.polls == 3:
+                raise SimulatedRestartError()
+
+    # the failed task stays failed, so the worker holds off until the process goes away
+    with pytest.raises(SimulatedRestartError):
+        HoldingService(engine, search, poll_seconds=0).run_if_needed()
+
     assert dispatched == []
     assert rebuild_status(db) == index_rebuild.IDLE
+
+
+def test_a_failed_upgrade_is_reported_to_admins(engine, db, dispatched):
+    add_source(db, "docs")
+    search = FakeSearch(documents=0, upgrade_failed=True)
+    flag = index_rebuild.index_upgrade_failure(search)
+
+    assert flag["task_uid"] == 7
+    assert "upgrade broke" in flag["message"]
+    assert "restart" in flag["action"].lower()
+
+
+def test_no_upgrade_failure_is_reported_when_the_upgrade_is_fine(engine, db, dispatched):
+    assert index_rebuild.index_upgrade_failure(FakeSearch(documents=3)) is None
+
+
+def test_an_upgrade_task_query_error_is_retried_not_taken_as_no_upgrade(engine, db, dispatched):
+    add_source(db, "docs")
+    # the first two checks can't read the task list, so the index must not be trusted yet
+    search = FakeSearch(documents=0, task_query_errors=2)
+
+    assert service(engine, search).run_if_needed() is True
+
+    assert [c["source"] for c in dispatched] == ["docs"]
+    assert search.task_query_errors == 0
+
+
+def test_a_busy_but_empty_first_sample_is_looked_at_again(engine, db, dispatched):
+    add_source(db, "docs")
+    # first sample: zero documents but indexing. That isn't a decision, so look again.
+    search = FakeSearch(documents=0, indexing_for=1)
+
+    assert service(engine, search).run_if_needed() is True
+
+    assert [c["source"] for c in dispatched] == ["docs"]
 
 
 def test_an_interrupted_rebuild_resumes_with_the_sources_that_were_left(engine, db, dispatched):
@@ -276,6 +365,27 @@ def test_rebuild_starts_in_the_background_by_default(monkeypatch, engine):
     assert len(started) == 1
 
 
+def test_a_rebuild_interrupted_while_auto_rebuild_is_off_reads_as_idle_and_resumes_later(
+    monkeypatch, engine, db, dispatched
+):
+    add_source(db, "docs")
+    add_source(db, "photos")
+    db.add(AppSetting(key=STATE_KEY, value=json.dumps(
+        {"started_at": "2026-10-07T00:00:00+00:00", "total": 2, "pending": ["docs", "photos"]}
+    )))
+    db.commit()
+    monkeypatch.setattr(settings, "index_auto_rebuild", False)
+
+    # the banner must not claim a rebuild that nothing is running
+    assert rebuild_status(db) == index_rebuild.IDLE
+
+    # the checkpoint is kept, so turning it back on picks up where it stopped
+    monkeypatch.setattr(settings, "index_auto_rebuild", True)
+    assert rebuild_status(db)["state"] == "running"
+    assert service(engine, FakeSearch(documents=0)).run_if_needed() is True
+    assert [c["source"] for c in dispatched] == ["docs", "photos"]
+
+
 def test_status_endpoint_reports_progress_to_a_member(member_client, db_session):
     assert member_client.get("/api/index-rebuild").json()["state"] == "idle"
 
@@ -318,7 +428,7 @@ class ScriptedService(IndexRebuildService):
     """Runs a callback where the real service would wait, so tests can play the agents."""
 
     def __init__(self, engine, search, on_pause):
-        super().__init__(engine, search, poll_seconds=0, wait_seconds=1)
+        super().__init__(engine, search, poll_seconds=0)
         self.on_pause = on_pause
 
     def _pause(self):
@@ -501,16 +611,111 @@ def test_a_deleted_source_drops_out_of_waiting(engine, db):
     assert fresh_status(engine) == index_rebuild.IDLE
 
 
-def test_a_failed_full_reindex_also_leaves_the_waiting_list(engine, db):
+def test_a_failed_full_reindex_leaves_the_waiting_list_with_its_error_recorded(engine, db):
+    add_agent(db, "agent-1", status="offline")
+    add_remote_source(db, "photos", "agent-1")
+    add_remote_source(db, "music", "agent-1")
+    enable_remote_agents(db)
+    db.commit()
+
+    def pause():
+        session = sessionmaker(bind=engine)()
+        job = session.scalar(select(AgentJob).where(AgentJob.active_key == "photos"))
+        job.status = "failed"
+        job.error = "agent could not read the share"
+        job.active_key = None
+        job.completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        session.commit()
+        session.close()
+        if pending_job(db, "music") is not None:
+            finish_job(engine, "music")
+
+    assert ScriptedService(engine, FakeSearch(documents=0), pause).run_if_needed() is True
+
+    assert fresh_status(engine) == index_rebuild.IDLE
+    db.expire_all()
+    errors = reindex_errors(db)
+    assert "agent could not read the share" in errors["photos"]["message"]
+    assert "music" not in errors
+
+
+def test_a_cancelled_full_reindex_is_recorded_as_an_error(engine, db):
     add_agent(db, "agent-1", status="offline")
     add_remote_source(db, "photos", "agent-1")
     enable_remote_agents(db)
 
     def pause():
-        finish_job(engine, "photos", status="failed")
+        finish_job(engine, "photos", status="cancelled")
 
     assert ScriptedService(engine, FakeSearch(documents=0), pause).run_if_needed() is True
 
+    db.expire_all()
+    assert "photos" in reindex_errors(db)
+    assert fresh_status(engine) == index_rebuild.IDLE
+
+
+def test_a_remote_source_that_cannot_be_queued_is_recorded_and_the_rest_still_run(engine, db, monkeypatch):
+    add_agent(db, "agent-1", status="online")
+    add_remote_source(db, "broken", "agent-1")
+    add_source(db, "docs")
+    enable_remote_agents(db)
+
+    class ExplodingDispatcher:
+        def __init__(self, db, search):
+            self.db = db
+
+        async def dispatch(self, source_id, reason, full=False):
+            if source_id == "broken":
+                raise RuntimeError("agent queue is corrupt")
+            return None
+
+    monkeypatch.setattr(index_rebuild, "ScanDispatcher", ExplodingDispatcher)
+
+    assert service(engine, FakeSearch(documents=0)).run_if_needed() is True
+
+    db.expire_all()
+    assert "agent queue is corrupt" in reindex_errors(db)["broken"]["message"]
+    assert "docs" not in reindex_errors(db)
+    assert fresh_status(engine) == index_rebuild.IDLE
+
+
+def test_a_full_job_that_was_already_active_does_not_count_for_the_rebuild(engine, db):
+    # the job was queued before the index was lost, so its batches may be gone
+    add_agent(db, "agent-1", status="online")
+    add_remote_source(db, "photos", "agent-1")
+    enable_remote_agents(db)
+    db.add(AgentJob(
+        id="pre-loss",
+        agent_id="agent-1",
+        source_id="photos",
+        kind="scan",
+        reason="manual",
+        status="running",
+        processing_mode="on_agent",
+        active_key="photos",
+        payload=json.dumps({"full": True}),
+        checkpoint="{}",
+    ))
+    db.commit()
+    seen = []
+
+    def pause():
+        session = sessionmaker(bind=engine)()
+        active = session.scalar(select(AgentJob).where(AgentJob.active_key == "photos"))
+        seen.append((active.id, active.status))
+        session.close()
+        if len(seen) == 1:
+            # the old job finishes, but the rebuild still needs a fresh full scan
+            finish_job(engine, "photos")
+            assert fresh_status(engine)["waiting_sources"] == 1
+        else:
+            finish_job(engine, "photos")
+
+    assert ScriptedService(engine, FakeSearch(documents=0), pause).run_if_needed() is True
+
+    assert seen[0] == ("pre-loss", "running")
+    assert seen[1][0] != "pre-loss"
+    assert seen[1][1] == "pending"
     assert fresh_status(engine) == index_rebuild.IDLE
 
 
@@ -689,6 +894,22 @@ def test_admin_status_list_is_empty_once_the_source_finishes(client, db_session)
 
     assert len(seen[0]) == 1
     assert client.get("/api/status").json()["waiting_for_agents"] == []
+
+
+def test_admin_status_shows_a_failed_in_place_upgrade(client, monkeypatch):
+    monkeypatch.setattr("app.api.status.meili_service", FakeSearch(upgrade_failed=True))
+
+    body = client.get("/api/status").json()
+
+    assert body["index_upgrade_failure"]["task_uid"] == 7
+    assert "upgrade broke" in body["index_upgrade_failure"]["message"]
+    assert body["index_upgrade_failure"]["action"]
+
+
+def test_admin_status_has_no_upgrade_failure_when_the_upgrade_is_fine(client, monkeypatch):
+    monkeypatch.setattr("app.api.status.meili_service", FakeSearch(documents=3))
+
+    assert client.get("/api/status").json()["index_upgrade_failure"] is None
 
 
 def test_member_cannot_read_the_admin_waiting_list(member_client, db_session):

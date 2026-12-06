@@ -328,6 +328,12 @@ export interface IndexRebuildStatus {
 }
 
 /** A source a rebuild is holding until its agent is back online (admin Status page) */
+export interface IndexUpgradeFailure {
+  task_uid: number | null
+  message: string
+  action: string
+}
+
 export interface WaitingForAgentSource {
   source_id: string
   source_name: string
@@ -340,6 +346,7 @@ export interface StatusResponse {
   legacy_mode?: boolean
   index_empty_without_rebuild?: boolean
   waiting_for_agents?: WaitingForAgentSource[]
+  index_upgrade_failure?: IndexUpgradeFailure | null
 }
 
 // ============================================================================

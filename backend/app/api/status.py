@@ -5,6 +5,7 @@
 Status and health API endpoints
 Provides system health checks and per-source indexing status
 """
+import asyncio
 import logging
 from typing import List
 
@@ -17,7 +18,12 @@ from ..models import User
 from ..services.indexer import IndexingService
 from ..services.scheduler import get_source_lock
 from ..services.search import SearchService, meili_service
-from ..services.index_rebuild import index_empty_without_rebuild, rebuild_status, sources_waiting_for_agents
+from ..services.index_rebuild import (
+    index_empty_without_rebuild,
+    index_upgrade_failure,
+    rebuild_status,
+    sources_waiting_for_agents,
+)
 from ..services.reindex_errors import reindex_errors
 from .auth import require_admin, require_signed_in
 
@@ -84,6 +90,7 @@ async def get_status(db: Session = Depends(get_db), current_user: User = Depends
         "sources": status_list,
         "legacy_mode": legacy_meili_mode(),
         "index_empty_without_rebuild": await index_empty_without_rebuild(db, meili_service),
+        "index_upgrade_failure": await asyncio.to_thread(index_upgrade_failure, meili_service),
         "waiting_for_agents": sources_waiting_for_agents(db),
     }
 

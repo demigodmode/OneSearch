@@ -287,6 +287,15 @@ export default function StatusPage() {
         </Alert>
       )}
 
+      {statusData?.index_upgrade_failure && (
+        <Alert role="note" className="mb-8">
+          <AlertDescription>
+            Meilisearch's in-place upgrade failed{statusData.index_upgrade_failure.task_uid !== null ? ` (task ${statusData.index_upgrade_failure.task_uid})` : ''}: {statusData.index_upgrade_failure.message}.
+            The search engine is stuck, so the index isn't rebuilt yet. {statusData.index_upgrade_failure.action}
+          </AlertDescription>
+        </Alert>
+      )}
+
       {statusData?.waiting_for_agents && statusData.waiting_for_agents.length > 0 && (
         <Alert role="note" className="mb-8">
           <AlertDescription>
