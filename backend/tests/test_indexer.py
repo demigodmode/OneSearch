@@ -1550,3 +1550,128 @@ class TestSessionKeepsRowsAfterBatchCommits:
 
         reloads = [s for s in statements if s.startswith("SELECT") and "indexed_files.id = ?" in s]
         assert reloads == []
+
+
+class TestEditDuringConfirmation:
+    """The stored size and mtime are the ones the submitted text came from, not the ones on disk at settle time"""
+
+    @pytest.mark.asyncio
+    @patch('app.services.indexer.FileScanner')
+    async def test_file_edited_while_its_batch_is_pending_is_reindexed_next_scan(
+        self, mock_scanner_class, db_session, mock_search_service, tmp_path
+    ):
+        doc = tmp_path / "doc.txt"
+        doc.write_text("old text")
+        db_session.add(Source(
+            id="edit_src", name="Edit", root_path=str(tmp_path),
+            include_patterns=json.dumps(["**/*.txt"]), exclude_patterns=json.dumps([]),
+        ))
+        db_session.commit()
+        mock_scanner = Mock()
+        mock_scanner.scan.return_value = [str(doc)]
+        mock_scanner_class.return_value = mock_scanner
+
+        async def edit_then_confirm(task_uid, timeout_ms=30000):
+            doc.write_text("replacement text that is longer than before")
+
+        mock_search_service.wait_for_index_task.side_effect = edit_then_confirm
+        await IndexingService(db_session, mock_search_service).index_source("edit_src")
+
+        mock_search_service.wait_for_index_task.side_effect = None
+        mock_search_service.index_documents.reset_mock()
+        await IndexingService(db_session, mock_search_service).index_source("edit_src")
+
+        resent = [c.args[0][0].path for c in mock_search_service.index_documents.await_args_list]
+        assert resent == [str(doc)]
+
+
+class TestFullRunKeepsFlagOnRejectedBatch:
+    """A full run that couldn't index a file in the engine has not finished its job"""
+
+    @pytest.mark.asyncio
+    @patch('app.services.indexer.FileScanner')
+    async def test_flagged_run_with_rejected_batch_keeps_flag_and_next_scan_is_full(
+        self, mock_scanner_class, db_session, mock_search_service, tmp_path
+    ):
+        from app.services.full_reindex_flags import mark_needs_full_reindex, needs_full_reindex
+
+        doc = tmp_path / "doc.txt"
+        doc.write_text("only file")
+        db_session.add(Source(
+            id="rej_src", name="Rejected", root_path=str(tmp_path),
+            include_patterns=json.dumps(["**/*.txt"]), exclude_patterns=json.dumps([]),
+        ))
+        db_session.commit()
+        mock_scanner = Mock()
+        mock_scanner.scan.return_value = [str(doc)]
+        mock_scanner_class.return_value = mock_scanner
+        mark_needs_full_reindex(db_session, "rej_src")
+
+        mock_search_service.wait_for_index_task.side_effect = IndexTaskFailedError(
+            "Meilisearch indexing task failed: document is too big"
+        )
+        stats = await IndexingService(db_session, mock_search_service).index_source("rej_src")
+
+        assert stats.failed == 1
+        assert stats.needs_full_reindex
+        assert needs_full_reindex(db_session, "rej_src")
+
+        mock_search_service.wait_for_index_task.side_effect = None
+        mock_search_service.delete_documents_by_filter_confirmed.reset_mock()
+        mock_search_service.index_documents.reset_mock()
+        stats = await IndexingService(db_session, mock_search_service).index_source("rej_src")
+
+        mock_search_service.delete_documents_by_filter_confirmed.assert_awaited_once()
+        resent = [c.args[0][0].path for c in mock_search_service.index_documents.await_args_list]
+        assert resent == [str(doc)]
+        assert not stats.needs_full_reindex
+        assert not needs_full_reindex(db_session, "rej_src")
+
+
+class TestBusyErrorBeforeSubmit:
+    """A busy error on the pre-submit commit has to reach the run's rollback, not the per-file catch"""
+
+    @pytest.mark.asyncio
+    @patch('app.services.indexer.FileScanner')
+    async def test_busy_commit_before_submit_raises_original_error_and_records_no_failure(
+        self, mock_scanner_class, db_session, mock_search_service, tmp_path, monkeypatch
+    ):
+        from app.config import settings
+
+        # a one-file batch is submitted inside the file loop, where the per-file catch sits
+        monkeypatch.setattr(settings, "meilisearch_batch_size", 1)
+        import sqlite3
+
+        from sqlalchemy import event
+        from sqlalchemy.exc import OperationalError
+
+        doc = tmp_path / "doc.txt"
+        doc.write_text("busy")
+        db_session.add(Source(
+            id="busy_src", name="Busy", root_path=str(tmp_path),
+            include_patterns=json.dumps(["**/*.txt"]), exclude_patterns=json.dumps([]),
+        ))
+        db_session.commit()
+        mock_scanner = Mock()
+        mock_scanner.scan.return_value = [str(doc)]
+        mock_scanner_class.return_value = mock_scanner
+
+        # the first INSERT into indexed_files is the flush of the pre-submit commit
+        state = {"hit": False}
+
+        def busy_first_insert(conn, cursor, statement, parameters, context, executemany):
+            if not state["hit"] and statement.startswith("INSERT INTO indexed_files"):
+                state["hit"] = True
+                raise OperationalError(statement, parameters, sqlite3.OperationalError("database is locked"))
+
+        engine = db_session.get_bind()
+        event.listen(engine, "before_cursor_execute", busy_first_insert)
+        try:
+            with pytest.raises(OperationalError, match="database is locked"):
+                await IndexingService(db_session, mock_search_service).index_source("busy_src")
+        finally:
+            event.remove(engine, "before_cursor_execute", busy_first_insert)
+
+        mock_search_service.index_documents.assert_not_awaited()
+        db_session.rollback()
+        assert db_session.query(IndexedFile).filter_by(source_id="busy_src", status="failed").count() == 0

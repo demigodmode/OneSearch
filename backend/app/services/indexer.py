@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import case, func, select, update
+from sqlalchemy.exc import DBAPIError, PendingRollbackError
 from sqlalchemy.orm import Session
 
 from ..config import settings
@@ -42,6 +43,9 @@ class _PendingBatch:
     task_uid: Any
     doc_ids: list[str]
     paths: list[str]
+    # size and mtime as they were when the file was read for this batch, parallel to paths.
+    # Settling writes these back, so a file edited while the batch was pending gets reindexed.
+    versions: list[tuple[int, datetime]]
 
 
 def document_id_for_path(source_id: str, file_path: str) -> str:
@@ -62,6 +66,10 @@ class IndexingStats:
         self.failed = 0
         self.skipped = 0  # Unsupported file types
         self.errors: list[dict[str, str]] = []
+        # Files the engine rejected or never confirmed. A full run with any of these
+        # still needs another full run, so the callers must keep their reindex error.
+        self.engine_incomplete = 0
+        self.needs_full_reindex = False
 
     def to_dict(self) -> dict:
         """Convert stats to dictionary"""
@@ -215,6 +223,7 @@ class IndexingService:
 
             # Process current files
             documents_to_index = []
+            versions_to_index: list[tuple[int, datetime]] = []
             pending_batches: list[_PendingBatch] = []
             files_processed = 0
 
@@ -237,6 +246,11 @@ class IndexingService:
                     elif reason == "modified":
                         stats.modified_files += 1
 
+                    # Read the version before extracting: if the file changes mid-extraction,
+                    # the stored version is the older one and the next scan picks it up again
+                    st = Path(file_path).stat()
+                    version = (st.st_size, datetime.fromtimestamp(st.st_mtime))
+
                     # Extract document
                     document = await self._extract_document(file_path, source.id, source.name)
 
@@ -254,10 +268,11 @@ class IndexingService:
 
                     # Add to batch for indexing
                     documents_to_index.append(document)
+                    versions_to_index.append(version)
                     total_bytes_processed += document.size_bytes
 
                     # Update indexed_files table
-                    self._update_indexed_file(source_id, file_path, status="success")
+                    self._update_indexed_file(source_id, file_path, status="success", version=version)
 
                     stats.successful += 1
 
@@ -266,8 +281,11 @@ class IndexingService:
                         logger.debug(
                             f"Indexing batch of {len(documents_to_index)} documents to Meilisearch"
                         )
-                        await self._submit_batch(source_id, documents_to_index, pending_batches, stats)
+                        await self._submit_batch(
+                            source_id, documents_to_index, versions_to_index, pending_batches, stats
+                        )
                         documents_to_index = []
+                        versions_to_index = []
 
                     # Progress reporting
                     if files_processed % settings.indexing_progress_interval == 0:
@@ -283,6 +301,11 @@ class IndexingService:
                     logger.info(f"File deleted during indexing: {file_path}")
                     current_files.discard(file_path)
                     # _handle_deleted_files will clean up DB/Meilisearch at end of run
+
+                except (DBAPIError, PendingRollbackError):
+                    # The session is unusable after a database error, so the run's rollback
+                    # has to see the original error. Catching it here would record a file failure.
+                    raise
 
                 except Exception as e:
                     logger.warning(
@@ -300,7 +323,9 @@ class IndexingService:
             # Index remaining documents
             if documents_to_index:
                 logger.debug(f"Indexing final batch of {len(documents_to_index)} documents")
-                await self._submit_batch(source_id, documents_to_index, pending_batches, stats)
+                await self._submit_batch(
+                    source_id, documents_to_index, versions_to_index, pending_batches, stats
+                )
             # Nothing counts as indexed until every submitted task has finished
             while pending_batches:
                 await self._settle_oldest_batch(source_id, pending_batches, stats)
@@ -312,8 +337,12 @@ class IndexingService:
             stats.deleted_files = deleted_count
 
             if full:
-                # Same transaction as the final commit, so a failed run keeps the flag
-                clear_needs_full_reindex(self.db, source_id, commit=False)
+                # Only a clean full run clears the flag. Extraction failures don't count here:
+                # a corrupt file fails every run, and keeping the flag would make every scan full.
+                stats.needs_full_reindex = stats.engine_incomplete > 0
+                if not stats.needs_full_reindex:
+                    # Same transaction as the final commit, so a failed run keeps the flag
+                    clear_needs_full_reindex(self.db, source_id, commit=False)
             # Commit all database changes
             self.db.commit()
 
@@ -351,6 +380,7 @@ class IndexingService:
         self,
         source_id: str,
         documents: list[Document],
+        versions: list[tuple[int, datetime]],
         pending: list[_PendingBatch],
         stats: IndexingStats,
     ) -> None:
@@ -363,11 +393,12 @@ class IndexingService:
             task_uid=None,
             doc_ids=[d.id for d in documents],
             paths=[d.path for d in documents],
+            versions=versions,
         )
         # Commit before the engine sees the batch. If the process stops after Meilisearch
         # accepts it, the next scan still has these paths and can delete the ones that are gone.
         self._persist_batch_status(
-            source_id, batch.paths, "unconfirmed", "batch submitted, outcome not confirmed yet"
+            source_id, batch, "unconfirmed", "batch submitted, outcome not confirmed yet"
         )
         try:
             task = await self.search_service.index_documents(documents)
@@ -393,14 +424,14 @@ class IndexingService:
         except Exception as e:
             self._unconfirm_batch(source_id, batch, stats, e)
         else:
-            self._persist_batch_status(source_id, batch.paths, "success", None)
+            self._persist_batch_status(source_id, batch, "success", None)
 
     def _persist_batch_status(
-        self, source_id: str, paths: list[str], status: str, error: str | None
+        self, source_id: str, batch: _PendingBatch, status: str, error: str | None
     ) -> None:
         """Write a batch's rows and commit now, so the writer lock is held only for this write."""
-        for path in paths:
-            self._update_indexed_file(source_id, path, status=status, error=error)
+        for path, version in zip(batch.paths, batch.versions, strict=True):
+            self._update_indexed_file(source_id, path, status=status, error=error, version=version)
         self.db.commit()
 
     async def _fail_batch(
@@ -436,7 +467,8 @@ class IndexingService:
             stats.successful -= 1
             stats.failed += 1
             stats.errors.append({"file": path, "error": error})
-        self._persist_batch_status(source_id, batch.paths, status, error)
+        stats.engine_incomplete += len(batch.paths)
+        self._persist_batch_status(source_id, batch, status, error)
 
     def _get_indexed_files_map(self, source_id: str) -> dict[str, IndexedFile]:
         """
@@ -605,7 +637,12 @@ class IndexingService:
         return "success"
 
     def _update_indexed_file(
-        self, source_id: str, file_path: str, status: str = "success", error: str | None = None
+        self,
+        source_id: str,
+        file_path: str,
+        status: str = "success",
+        error: str | None = None,
+        version: tuple[int, datetime] | None = None,
     ):
         """
         Update or create indexed_files record
@@ -615,28 +652,32 @@ class IndexingService:
             file_path: File path
             status: Status (success, failed, skipped)
             error: Error message if any
+            version: (size, mtime) read when the file was extracted. Without it the file is stat'd now.
         """
-        # Get file stats - handle case where file disappeared
-        path = Path(file_path)
-        try:
-            stat = path.stat()
-            size_bytes = stat.st_size
-            modified_at = datetime.fromtimestamp(stat.st_mtime)
-        except FileNotFoundError:
-            # File was deleted between scan and now
-            # Mark as failed so we can track it was attempted
-            logger.warning(f"File disappeared before updating record: {file_path}")
-            size_bytes = 0
-            modified_at = datetime.now(timezone.utc).replace(tzinfo=None)
-            status = "failed"
-            error = error or "File not found during index update"
-        except (OSError, PermissionError) as e:
-            # Other file access errors
-            logger.warning(f"Error accessing file during update: {file_path}: {e}")
-            size_bytes = 0
-            modified_at = datetime.now(timezone.utc).replace(tzinfo=None)
-            status = "failed"
-            error = error or f"File access error: {str(e)}"
+        if version is not None:
+            size_bytes, modified_at = version
+        else:
+            # Get file stats - handle case where file disappeared
+            path = Path(file_path)
+            try:
+                stat = path.stat()
+                size_bytes = stat.st_size
+                modified_at = datetime.fromtimestamp(stat.st_mtime)
+            except FileNotFoundError:
+                # File was deleted between scan and now
+                # Mark as failed so we can track it was attempted
+                logger.warning(f"File disappeared before updating record: {file_path}")
+                size_bytes = 0
+                modified_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                status = "failed"
+                error = error or "File not found during index update"
+            except (OSError, PermissionError) as e:
+                # Other file access errors
+                logger.warning(f"Error accessing file during update: {file_path}: {e}")
+                size_bytes = 0
+                modified_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                status = "failed"
+                error = error or f"File access error: {str(e)}"
 
         # A row added earlier in this run may not be flushed yet, so check our own map first.
         # Flushing here would take SQLite's writer lock for the rest of the scan.

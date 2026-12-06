@@ -420,10 +420,12 @@ class IndexRebuildService:
         lock = get_source_lock(source_id)
         lock.acquire()
         try:
-            self._dispatch(db, source_id)
+            stats = self._dispatch(db, source_id)
             source.last_scan_at = datetime.now(timezone.utc).replace(tzinfo=None)
             db.commit()
-            clear_reindex_error(db, source_id)
+            # a full run with rejected files is not a finished rebuild, so the error stays
+            if not getattr(stats, "needs_full_reindex", False):
+                clear_reindex_error(db, source_id)
             logger.info("Rebuilt search index for source '%s'", source_id)
         except Exception as error:
             db.rollback()

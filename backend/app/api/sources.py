@@ -1122,7 +1122,8 @@ def _run_local_reindex(engine, source_id: str, full: bool, lock: threading.Lock)
         if source is not None:
             source.last_scan_at = datetime.now(timezone.utc).replace(tzinfo=None)
             db.commit()
-        clear_reindex_error(db, source_id)
+        if not stats.needs_full_reindex:
+            clear_reindex_error(db, source_id)
         logger.info(
             f"Reindex complete for '{source_id}': "
             f"{stats.successful} successful, {stats.failed} failed, {stats.skipped} skipped"
