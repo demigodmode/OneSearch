@@ -9,11 +9,13 @@ from sqlalchemy.orm import Session
 
 from app.api import sources
 from app.models import AuditEvent, Source
+from app.services.reindex_errors import record_reindex_error, reindex_errors
 from app.services.scheduler import get_source_lock, source_lock_held
 
 
 class FakeStats:
     successful = failed = skipped = 0
+    needs_full_reindex = False
 
     def to_dict(self) -> dict[str, int]:
         return {"successful": 0, "failed": 0, "skipped": 0}
@@ -26,6 +28,7 @@ class FakeDispatcher:
     calls: list[dict] = []
     release = threading.Event()
     error: Exception | None = None
+    stats = FakeStats
 
     def __init__(self, *args, **kwargs):
         pass
@@ -35,7 +38,7 @@ class FakeDispatcher:
         FakeDispatcher.release.wait(timeout=5)
         if FakeDispatcher.error is not None:
             raise FakeDispatcher.error
-        return FakeStats()
+        return FakeDispatcher.stats()
 
 
 @pytest.fixture
@@ -85,6 +88,24 @@ def test_reindex_returns_202_before_the_work_finishes(client, local_source, disp
     dispatcher.release.set()
     wait_until_unlocked("docs")
     assert dispatcher.calls == [{"source_id": "docs", "reason": "manual", "full": False}]
+
+
+def test_full_run_with_rejected_files_keeps_the_reindex_error(
+    client, local_source, dispatcher, db_session, monkeypatch
+):
+    class IncompleteStats(FakeStats):
+        needs_full_reindex = True
+
+    monkeypatch.setattr(dispatcher, "stats", IncompleteStats)
+    record_reindex_error(db_session, local_source.id, RuntimeError("earlier rebuild failed"))
+    dispatcher.release.set()
+
+    response = client.post(f"/api/sources/{local_source.id}/reindex?full=true")
+    assert response.status_code == 202, response.text
+    wait_until_unlocked("docs")
+
+    db_session.rollback()
+    assert "docs" in reindex_errors(db_session)
 
 
 def test_full_reindex_passes_the_flag_to_the_background_run(client, local_source, dispatcher):

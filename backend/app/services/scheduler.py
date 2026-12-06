@@ -492,7 +492,8 @@ class SchedulerService:
                     f"Scheduled indexing complete for '{source.name}': {result.successful} indexed, {result.failed} failed"
                 )
             db.commit()
-            if lock is not None:
+            # remote dispatch returns a job, which has no such flag
+            if lock is not None and not getattr(result, "needs_full_reindex", False):
                 clear_reindex_error(db, source_id)
         finally:
             if lock is not None:
