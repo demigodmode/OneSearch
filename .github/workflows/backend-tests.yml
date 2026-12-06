@@ -76,6 +76,26 @@ jobs:
         run: |
           uv run --frozen pytest backend/tests/ -v --tb=short --color=yes --cov=app
 
+      - name: Run CLI tests
+        run: |
+          uv run --frozen pytest cli/tests/ -v --tb=short --color=yes
+
+      - name: Run shared tests
+        run: |
+          uv run --frozen pytest shared/tests/ -v --tb=short --color=yes
+
+      - name: Build onesearch-cli package
+        if: matrix.python == '3.13'
+        run: |
+          uv run --frozen --with build python -m build cli
+
+      - name: Upload onesearch-cli artifacts
+        if: matrix.python == '3.13'
+        uses: actions/upload-artifact@v7
+        with:
+          name: onesearch-cli-dist
+          path: cli/dist/*
+
   # Legacy mode still runs its own Meilisearch v1.12 container, so the live
   # tests also run against v1.12. Kept as its own job so the required `test`
   # checks keep their names.
@@ -123,24 +143,3 @@ jobs:
           MEILI_MASTER_KEY: test-master-key
         run: |
           uv run --frozen pytest backend/tests/test_meilisearch_integration.py backend/tests/test_api.py -v --tb=short --color=yes
-
-      - name: Run CLI tests
-        run: |
-          uv run --frozen pytest cli/tests/ -v --tb=short --color=yes
-
-      - name: Run shared tests
-        run: |
-          uv run --frozen pytest shared/tests/ -v --tb=short --color=yes
-
-      - name: Build onesearch-cli package
-        if: matrix.python == '3.13'
-        run: |
-          uv run --frozen --with build python -m build cli
-
-      - name: Upload onesearch-cli artifacts
-        if: matrix.python == '3.13'
-        uses: actions/upload-artifact@v7
-        with:
-          name: onesearch-cli-dist
-          path: cli/dist/*
-

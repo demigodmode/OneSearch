@@ -35,3 +35,12 @@ def test_legacy_meilisearch_v1_12_still_runs_the_live_tests():
     assert _meili_image(job) == "getmeili/meilisearch:v1.12"
     run_step = next(step for step in job["steps"] if step.get("name") == "Run live Meilisearch tests")
     assert "backend/tests/test_meilisearch_integration.py" in run_step["run"]
+
+
+def test_cli_and_shared_steps_run_in_the_python_matrix_job():
+    jobs = _jobs()
+    wanted = {"Run CLI tests", "Run shared tests", "Build onesearch-cli package", "Upload onesearch-cli artifacts"}
+    test_steps = {step.get("name") for step in jobs["test"]["steps"]}
+    legacy_steps = {step.get("name") for step in jobs["meilisearch-v1-12"]["steps"]}
+    assert wanted <= test_steps
+    assert not wanted & legacy_steps
