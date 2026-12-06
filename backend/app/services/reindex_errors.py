@@ -4,60 +4,70 @@
 """Last background reindex failure per local source, so the Status page can show it.
 
 Kept in app settings instead of a column on sources, so 1.8.x can still start on
-this database after a downgrade.
+this database after a downgrade. Each source has its own row, so recording and
+clearing different sources never rewrite the same value.
 """
 import json
 import logging
-import threading
 from datetime import datetime, timezone
 from typing import Any
 
+from sqlalchemy import delete, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from ..models import AppSetting
 
 logger = logging.getLogger(__name__)
 
-KEY = "reindex_errors"
+KEY_PREFIX = "reindex_error:"
+# one shared JSON row from an unreleased build, dropped whenever we touch the store
+LEGACY_KEY = "reindex_errors"
 MAX_MESSAGE_CHARS = 500
 
-# several reindex threads can finish at once, and each rewrites the whole row
-_write_lock = threading.Lock()
+
+def _key(source_id: str) -> str:
+    return KEY_PREFIX + source_id
 
 
 def reindex_errors(db: Session) -> dict[str, dict[str, Any]]:
-    row = db.get(AppSetting, KEY)
-    if row is None:
-        return {}
-    try:
-        errors = json.loads(row.value)
-    except ValueError:
-        return {}
-    return errors if isinstance(errors, dict) else {}
+    rows = db.execute(
+        select(AppSetting.key, AppSetting.value).where(
+            AppSetting.key.startswith(KEY_PREFIX, autoescape=True)
+        )
+    ).all()
+    errors = {}
+    for key, value in rows:
+        try:
+            entry = json.loads(value)
+        except ValueError:
+            continue
+        if isinstance(entry, dict):
+            errors[key[len(KEY_PREFIX):]] = entry
+    return errors
 
 
-def _save(db: Session, errors: dict[str, dict[str, Any]], *, commit: bool = True) -> None:
-    row = db.get(AppSetting, KEY)
-    if row is None:
-        db.add(AppSetting(key=KEY, value=json.dumps(errors)))
-    else:
-        row.value = json.dumps(errors)
-    if commit:
-        db.commit()
+def _drop_legacy_row(db: Session) -> None:
+    db.execute(delete(AppSetting).where(AppSetting.key == LEGACY_KEY))
 
 
 def record_reindex_error(db: Session, source_id: str, error: BaseException) -> None:
     """Remember why the last reindex of a source failed. Never raises."""
     message = str(error) or type(error).__name__
+    value = json.dumps(
+        {
+            "message": message[:MAX_MESSAGE_CHARS],
+            "at": datetime.now(timezone.utc).isoformat(),
+        }
+    )
     try:
-        with _write_lock:
-            db.expire_all()
-            errors = reindex_errors(db)
-            errors[source_id] = {
-                "message": message[:MAX_MESSAGE_CHARS],
-                "at": datetime.now(timezone.utc).isoformat(),
-            }
-            _save(db, errors)
+        db.execute(
+            sqlite_insert(AppSetting)
+            .values(key=_key(source_id), value=value)
+            .on_conflict_do_update(index_elements=["key"], set_={"value": value})
+        )
+        _drop_legacy_row(db)
+        db.commit()
     except Exception:
         db.rollback()
         logger.exception("Could not save the reindex error for source '%s'", source_id)
@@ -70,12 +80,10 @@ def clear_reindex_error(db: Session, source_id: str, *, commit: bool = True) -> 
     together with the job completion it belongs to.
     """
     try:
-        with _write_lock:
-            if commit:
-                db.expire_all()
-            errors = reindex_errors(db)
-            if errors.pop(source_id, None) is not None:
-                _save(db, errors, commit=commit)
+        db.execute(delete(AppSetting).where(AppSetting.key == _key(source_id)))
+        _drop_legacy_row(db)
+        if commit:
+            db.commit()
     except Exception:
         # inside the caller's transaction a rollback would undo their work too
         if commit:
