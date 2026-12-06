@@ -73,9 +73,9 @@ Nothing to set up. Pull the new image and restart as usual.
 
 1.9.0 ships a newer search engine, Meilisearch v1.59 instead of v1.12. The index it keeps on disk has a new format, so on the first start Meilisearch converts your existing index in place. Your documents, sources and users stay as they are. On a small library this takes a second or two. On a big one, give the first start a bit longer before you worry.
 
-If that conversion fails, OneSearch deletes the old index and rebuilds it from your sources by itself. While it runs, everyone sees a banner saying search results are incomplete, with a count of sources done. Sources on a remote agent that's offline wait until the agent is back. Once only those are left, the banner goes away and admins see a note on the Status page listing them. You can turn the automatic rebuild off with `INDEX_AUTO_REBUILD=false`, see [Environment variables](../configuration/environment-variables.md).
+If Meilisearch says the index is too old to convert, OneSearch deletes it and rebuilds it from your sources by itself. While it runs, everyone sees a banner saying search results are incomplete, with a count of sources done. Sources on a remote agent that's offline wait until the agent is back. Once only those are left, the banner goes away and admins see a note on the Status page listing them. You can turn the automatic rebuild off with `INDEX_AUTO_REBUILD=false`, see [Environment variables](../configuration/environment-variables.md).
 
-If the conversion fails and the rebuild doesn't start, the Status page shows the failed upgrade and what to do. Recovery is manual:
+Any other conversion failure leaves the index alone, so nothing is deleted by mistake. You'll notice it one of two ways: the Status page shows a failed upgrade and what to do, or search stays unavailable and the logs show Meilisearch restarting over and over. Recovery is manual:
 
 - **Default setup (managed Meilisearch):** restart OneSearch. If it fails again, stop the stack, delete the search index volume and start it again.
 - **Two-container setup:** restart the Meilisearch container, not OneSearch. If it fails again, stop the stack, delete the `meilisearch_data` volume and start it again.

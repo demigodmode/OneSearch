@@ -77,5 +77,7 @@ def clear_reindex_error(db: Session, source_id: str, *, commit: bool = True) -> 
             if errors.pop(source_id, None) is not None:
                 _save(db, errors, commit=commit)
     except Exception:
-        db.rollback()
+        # inside the caller's transaction a rollback would undo their work too
+        if commit:
+            db.rollback()
         logger.exception("Could not clear the reindex error for source '%s'", source_id)
