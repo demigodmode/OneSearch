@@ -1358,3 +1358,195 @@ class TestBatchWindowMemory:
             assert [r.path for r in failed] == [failed_path]
             removed = mock_search_service.delete_documents_confirmed.await_args.args[0]
             assert removed == [document_id_for_path("mem_src", failed_path)]
+
+
+class Interrupted(BaseException):
+    """Stands in for the process stopping: not an Exception, so the run's error handling won't catch it"""
+
+
+class TestInterruptedBatch:
+    """A stop between submit and settlement must not leave a removed file's document behind"""
+
+    @pytest.mark.asyncio
+    @patch('app.services.indexer.FileScanner')
+    async def test_next_scan_deletes_doc_for_file_removed_after_interrupted_submit(
+        self, mock_scanner_class, db_session, mock_search_service, tmp_path
+    ):
+        keep = tmp_path / "keep.txt"
+        gone = tmp_path / "gone.txt"
+        keep.write_text("keep me")
+        gone.write_text("about to vanish")
+        db_session.add(Source(
+            id="interrupt_src", name="Interrupt", root_path=str(tmp_path),
+            include_patterns=json.dumps(["**/*.txt"]), exclude_patterns=json.dumps([]),
+        ))
+        db_session.commit()
+
+        mock_scanner = Mock()
+        mock_scanner.scan.return_value = [str(keep), str(gone)]
+        mock_scanner_class.return_value = mock_scanner
+
+        # the engine accepted the batch, then the process stops before the task is confirmed
+        async def stop_before_settlement(task_uid, timeout_ms=30000):
+            raise Interrupted()
+
+        mock_search_service.wait_for_index_task.side_effect = stop_before_settlement
+        with pytest.raises(Interrupted):
+            await IndexingService(db_session, mock_search_service).index_source("interrupt_src")
+        # whatever the dead process hadn't committed is gone
+        db_session.rollback()
+
+        gone.unlink()
+        mock_scanner.scan.return_value = [str(keep)]
+        mock_search_service.wait_for_index_task.side_effect = None
+        mock_search_service.delete_documents_confirmed.reset_mock()
+
+        await IndexingService(db_session, mock_search_service).index_source("interrupt_src")
+
+        deleted_ids = [
+            doc_id
+            for call in mock_search_service.delete_documents_confirmed.await_args_list
+            for doc_id in call.args[0]
+        ]
+        assert document_id_for_path("interrupt_src", str(gone)) in deleted_ids
+        remaining = db_session.query(IndexedFile).filter_by(source_id="interrupt_src").all()
+        assert [r.path for r in remaining] == [str(keep)]
+
+
+class TestNeedsFullReindexFlag:
+    """A source whose rebuild failed gets a full scan next time, even though nothing changed on disk"""
+
+    @pytest.mark.asyncio
+    @patch('app.services.indexer.FileScanner')
+    async def test_flagged_incremental_scan_runs_full_and_clears_flag_after_success(
+        self, mock_scanner_class, db_session, mock_search_service, tmp_path
+    ):
+        from app.services.full_reindex_flags import mark_needs_full_reindex, needs_full_reindex
+
+        doc = tmp_path / "doc.txt"
+        doc.write_text("unchanged since last time")
+        db_session.add(Source(
+            id="flag_src", name="Flag", root_path=str(tmp_path),
+            include_patterns=json.dumps(["**/*.txt"]), exclude_patterns=json.dumps([]),
+        ))
+        db_session.commit()
+        mock_scanner = Mock()
+        mock_scanner.scan.return_value = [str(doc)]
+        mock_scanner_class.return_value = mock_scanner
+        await IndexingService(db_session, mock_search_service).index_source("flag_src")
+        mock_search_service.delete_documents_by_filter_confirmed.reset_mock()
+        mock_search_service.index_documents.reset_mock()
+
+        mark_needs_full_reindex(db_session, "flag_src")
+        assert needs_full_reindex(db_session, "flag_src")
+        await IndexingService(db_session, mock_search_service).index_source("flag_src")
+
+        mock_search_service.delete_documents_by_filter_confirmed.assert_awaited_once()
+        resent = [c.args[0][0].path for c in mock_search_service.index_documents.await_args_list]
+        assert resent == [str(doc)]
+        assert not needs_full_reindex(db_session, "flag_src")
+
+    @pytest.mark.asyncio
+    @patch('app.services.indexer.FileScanner')
+    async def test_flag_stays_when_flagged_scan_cannot_start(
+        self, mock_scanner_class, db_session, mock_search_service, tmp_path
+    ):
+        from app.services.full_reindex_flags import mark_needs_full_reindex, needs_full_reindex
+
+        missing_root = tmp_path / "nas"
+        db_session.add(Source(
+            id="flag_gone", name="Gone", root_path=str(missing_root),
+            include_patterns=json.dumps(["**/*.txt"]), exclude_patterns=json.dumps([]),
+        ))
+        db_session.commit()
+        mark_needs_full_reindex(db_session, "flag_gone")
+
+        with pytest.raises(FileNotFoundError):
+            await IndexingService(db_session, mock_search_service).index_source("flag_gone")
+
+        mock_search_service.delete_documents_by_filter_confirmed.assert_not_awaited()
+        assert needs_full_reindex(db_session, "flag_gone")
+
+
+class TestStatusWhileIndexing:
+    """Batches in flight are unconfirmed on purpose, so the Status page shouldn't call them failed mid-scan"""
+
+    @staticmethod
+    def _seed(db, root):
+        db.add(Source(
+            id="status_src", name="Status", root_path=str(root),
+            include_patterns=json.dumps(["**/*.txt"]), exclude_patterns=json.dumps([]),
+        ))
+        db.add(IndexedFile(source_id="status_src", path=str(root / "in_flight.txt"), status="unconfirmed"))
+        db.add(IndexedFile(source_id="status_src", path=str(root / "broken.txt"), status="failed", error_message="boom"))
+        db.commit()
+
+    def test_unconfirmed_rows_are_not_failed_while_the_source_is_indexing(self, db_session, tmp_path):
+        from app.services.indexer import IndexingService as Service
+        from app.services.scheduler import get_source_lock, put_source_lock
+
+        self._seed(db_session, tmp_path)
+        lock = get_source_lock("status_src")
+        lock.acquire()
+        try:
+            status = Service(db_session, Mock()).get_source_status("status_src")
+        finally:
+            lock.release()
+            put_source_lock("status_src")
+
+        assert status["failed"] == 1
+        assert [f["path"] for f in status["failed_files"]] == [str(tmp_path / "broken.txt")]
+
+    def test_unconfirmed_rows_count_as_failed_once_nothing_is_indexing(self, db_session, tmp_path):
+        from app.services.indexer import IndexingService as Service
+
+        self._seed(db_session, tmp_path)
+        status = Service(db_session, Mock()).get_source_status("status_src")
+
+        assert status["failed"] == 2
+        assert sorted(f["path"] for f in status["failed_files"]) == sorted(
+            [str(tmp_path / "in_flight.txt"), str(tmp_path / "broken.txt")]
+        )
+
+
+class TestSessionKeepsRowsAfterBatchCommits:
+    """Committing per batch must not make every loaded row reload on its next read"""
+
+    @pytest.mark.asyncio
+    @patch('app.services.indexer.FileScanner')
+    async def test_unchanged_rows_are_not_reloaded_after_batch_commits(
+        self, mock_scanner_class, db_session, mock_search_service, tmp_path, monkeypatch
+    ):
+        from sqlalchemy import event
+
+        from app.config import settings
+        monkeypatch.setattr(settings, "meilisearch_batch_size", 1)
+        unchanged = [tmp_path / f"same{i}.txt" for i in range(20)]
+        changed = tmp_path / "changed.txt"
+        for f in unchanged + [changed]:
+            f.write_text(f"text {f.name}")
+        db_session.add(Source(
+            id="expiry_src", name="Expiry", root_path=str(tmp_path),
+            include_patterns=json.dumps(["**/*.txt"]), exclude_patterns=json.dumps([]),
+        ))
+        db_session.commit()
+        mock_scanner = Mock()
+        mock_scanner.scan.return_value = [str(f) for f in unchanged + [changed]]
+        mock_scanner_class.return_value = mock_scanner
+        await IndexingService(db_session, mock_search_service).index_source("expiry_src")
+
+        # touch only one file so the rest are read back as unchanged after commits happen
+        changed.write_text("different text, different size")
+        statements = []
+
+        def record(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        event.listen(db_session.get_bind(), "before_cursor_execute", record)
+        try:
+            await IndexingService(db_session, mock_search_service).index_source("expiry_src")
+        finally:
+            event.remove(db_session.get_bind(), "before_cursor_execute", record)
+
+        reloads = [s for s in statements if s.startswith("SELECT") and "indexed_files.id = ?" in s]
+        assert reloads == []

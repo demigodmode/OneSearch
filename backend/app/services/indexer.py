@@ -23,6 +23,7 @@ from ..models import IndexedFile, Source
 from ..schemas import Document
 from .app_settings import AppSettingsService
 from .extractor_config import choose_extractor
+from .full_reindex_flags import clear_needs_full_reindex, needs_full_reindex
 from .scanner import FileScanner
 from .search import INDEX_TASK_WAIT_MS, IndexTaskFailedError, SearchService
 
@@ -105,6 +106,17 @@ class IndexingService:
         self._pending_rows: dict[tuple[str, str], IndexedFile] = {}
 
     async def index_source(self, source_id: str, full: bool = False) -> IndexingStats:
+        """Run index_source. The session keeps its loaded rows across the batch commits."""
+        # Every commit would expire the rows loaded for this run, and each would then reload
+        # on its next read. This session is the only writer for them during the run.
+        previous = self.db.expire_on_commit
+        self.db.expire_on_commit = False
+        try:
+            return await self._index_source(source_id, full)
+        finally:
+            self.db.expire_on_commit = previous
+
+    async def _index_source(self, source_id: str, full: bool = False) -> IndexingStats:
         """
         Index or reindex a source
 
@@ -139,6 +151,12 @@ class IndexingService:
             raise FileNotFoundError(f"Root path does not exist: {source.root_path}")
         if not root_path.is_dir():
             raise ValueError(f"Root path is not a directory: {source.root_path}")
+
+        # A failed rebuild left this source's documents unverified, and an incremental scan
+        # would skip every unchanged file, so it has to run full.
+        if needs_full_reindex(self.db, source_id):
+            full = True
+            logger.info(f"Source '{source.name}' needs a full reindex, running it in full")
 
         self._pending_rows = {}
 
@@ -293,6 +311,9 @@ class IndexingService:
             )
             stats.deleted_files = deleted_count
 
+            if full:
+                # Same transaction as the final commit, so a failed run keeps the flag
+                clear_needs_full_reindex(self.db, source_id, commit=False)
             # Commit all database changes
             self.db.commit()
 
@@ -343,6 +364,11 @@ class IndexingService:
             doc_ids=[d.id for d in documents],
             paths=[d.path for d in documents],
         )
+        # Commit before the engine sees the batch. If the process stops after Meilisearch
+        # accepts it, the next scan still has these paths and can delete the ones that are gone.
+        self._persist_batch_status(
+            source_id, batch.paths, "unconfirmed", "batch submitted, outcome not confirmed yet"
+        )
         try:
             task = await self.search_service.index_documents(documents)
             batch.task_uid = task.get("task_uid") or task.get("taskUid")
@@ -366,6 +392,16 @@ class IndexingService:
             await self._fail_batch(source_id, batch, stats, e)
         except Exception as e:
             self._unconfirm_batch(source_id, batch, stats, e)
+        else:
+            self._persist_batch_status(source_id, batch.paths, "success", None)
+
+    def _persist_batch_status(
+        self, source_id: str, paths: list[str], status: str, error: str | None
+    ) -> None:
+        """Write a batch's rows and commit now, so the writer lock is held only for this write."""
+        for path in paths:
+            self._update_indexed_file(source_id, path, status=status, error=error)
+        self.db.commit()
 
     async def _fail_batch(
         self, source_id: str, batch: _PendingBatch, stats: IndexingStats, error: Exception
@@ -400,7 +436,7 @@ class IndexingService:
             stats.successful -= 1
             stats.failed += 1
             stats.errors.append({"file": path, "error": error})
-            self._update_indexed_file(source_id, path, status=status, error=error)
+        self._persist_batch_status(source_id, batch.paths, status, error)
 
     def _get_indexed_files_map(self, source_id: str) -> dict[str, IndexedFile]:
         """
@@ -700,11 +736,18 @@ class IndexingService:
             raise ValueError(f"Source not found: {source_id}")
 
         # Get indexed files stats via SQL aggregation
+        # imported here: scheduler imports this module at load time
+        from .scheduler import source_lock_held
+
+        # Batches in flight are unconfirmed until the run settles them, so a source that is
+        # still indexing doesn't count them as failed.
+        failed_statuses = ("failed",) if source_lock_held(source_id) else ("failed", "unconfirmed")
+
         stats_stmt = select(
             func.count().label("total"),
             func.sum(case((IndexedFile.status == "success", 1), else_=0)).label("successful"),
             func.sum(
-                case((IndexedFile.status.in_(("failed", "unconfirmed")), 1), else_=0)
+                case((IndexedFile.status.in_(failed_statuses), 1), else_=0)
             ).label("failed"),
             func.sum(case((IndexedFile.status == "skipped", 1), else_=0)).label("skipped"),
             func.max(IndexedFile.indexed_at).label("last_indexed"),
@@ -722,7 +765,7 @@ class IndexingService:
             select(IndexedFile.path, IndexedFile.error_message)
             .where(
                 IndexedFile.source_id == source_id,
-                IndexedFile.status.in_(("failed", "unconfirmed")),
+                IndexedFile.status.in_(failed_statuses),
             )
             .limit(50)
         )

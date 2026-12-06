@@ -44,6 +44,7 @@ from ..services.agent_auth import effective_agent_status
 from ..services.agent_jobs import AgentJobService, JobConflict
 from ..services.app_settings import AppSettingsService
 from ..services.audit import AuditAction, AuditTarget, record_event
+from ..services.full_reindex_flags import clear_needs_full_reindex
 from ..services.indexer import DELETE_BATCH_SIZE, IndexingService, document_id_for_path
 from ..services.local_browse import LocalBrowseError, list_local_directories
 from ..services.reindex_errors import clear_reindex_error, record_reindex_error
@@ -1099,6 +1100,7 @@ async def delete_source(
 
     # source ids can be reused, so don't leave an old failure behind for the next one
     clear_reindex_error(db, source_id)
+    clear_needs_full_reindex(db, source_id)
     logger.info(f"Deleted source: {source_id} ({indexed_files_count} indexed files removed)")
 
     return None

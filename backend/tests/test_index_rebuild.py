@@ -25,6 +25,7 @@ from app.services.index_rebuild import (
     rebuild_status,
     start_index_rebuild_if_enabled,
 )
+from app.services.full_reindex_flags import needs_full_reindex
 from app.services.reindex_errors import record_reindex_error, reindex_errors
 from app.services.scheduler import source_lock_held
 
@@ -511,6 +512,17 @@ def test_a_source_that_fails_to_rebuild_keeps_its_error_for_the_status_page(engi
     errors = reindex_errors(db)
     assert errors["explodes"]["message"] == "boom"
     assert "docs" not in errors
+
+
+def test_a_failed_local_rebuild_requires_a_full_reindex_next_time(engine, db, dispatched):
+    add_source(db, "explodes")
+    add_source(db, "docs")
+
+    assert service(engine, FakeSearch(documents=0)).run_if_needed() is True
+
+    db.expire_all()
+    assert needs_full_reindex(db, "explodes")
+    assert not needs_full_reindex(db, "docs")
 
 
 def test_rebuild_does_not_start_when_turned_off(monkeypatch, engine):

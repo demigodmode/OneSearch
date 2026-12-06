@@ -27,6 +27,7 @@ from ..models import Agent, AgentJob, AppSetting, IndexedFile, Source
 from .agent_auth import effective_agent_status
 from .agent_jobs import AgentJobService
 from .app_settings import AppSettingsService
+from .full_reindex_flags import mark_needs_full_reindex
 from .reindex_errors import clear_reindex_error, record_reindex_error
 from .scan_dispatcher import AgentUnavailableError, RemoteAgentsDisabledError, ScanDispatcher
 from .scheduler import get_source_lock, put_source_lock
@@ -430,6 +431,8 @@ class IndexRebuildService:
                 raise
             logger.exception("Rebuilding source '%s' failed, moving on", source_id)
             record_reindex_error(db, source_id, error)
+            # the old documents may be unverified now, so the next local scan has to be full
+            mark_needs_full_reindex(db, source_id)
         finally:
             lock.release()
             put_source_lock(source_id)
