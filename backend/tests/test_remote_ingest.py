@@ -17,7 +17,7 @@ from onesearch_shared import (
 )
 from sqlalchemy import select
 
-from app.models import Agent, AgentBatch, IndexedFile, Source
+from app.models import Agent, AgentBatch, AgentScanEntry, AgentScanPage, IndexedFile, Source
 from app.services.agent_jobs import AgentJobService, JobConflict
 from app.services.reindex_errors import record_reindex_error, reindex_errors
 from app.services.remote_ingest import (
@@ -268,6 +268,63 @@ async def test_a_successful_manual_full_scan_clears_the_error_from_a_failed_rebu
     db.commit()
 
     assert job.status == "completed"
+    assert "s" not in reindex_errors(db)
+
+
+async def _finish_scan(db, service, mode, *, full):
+    source = db.get(Source, "s")
+    source.processing_mode = mode
+    job = AgentJobService(db).enqueue_scan(source, full=full)
+    db.commit()
+    if mode == "on_agent":
+        lease = AgentJobService(db).claim_next("a")
+        db.commit()
+        _settle_page(service, lease, job)
+        await service.reconcile_completion("a", job.id, lease.lease_token)
+    else:
+        job.status, job.lease_token_hash, job.lease_expires_at = "running", None, None
+        db.add_all(
+            [
+                AgentScanPage(
+                    job_id=job.id,
+                    sequence=0,
+                    checksum="0" * 64,
+                    cursor="page:1",
+                    scanned_count=1,
+                    is_final=True,
+                    entry_count=1,
+                ),
+                AgentScanEntry(
+                    job_id=job.id,
+                    page_sequence=0,
+                    path="new.txt",
+                    path_hash=remote_path_hash("new.txt"),
+                    size_bytes=1,
+                    modified_at_ns=1,
+                    needs_processing=False,
+                    outcome_status="skipped",
+                ),
+            ]
+        )
+        db.flush()
+        assert await service.settle_server_parent(job.id) == "completed"
+    db.commit()
+    assert job.status == "completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["on_agent", "on_server"])
+async def test_an_incremental_scan_does_not_clear_a_failed_rebuild(remote_job, mode):
+    db, _lease, failed = remote_job
+    failed.status, failed.active_key, failed.lease_token_hash = "failed", None, None
+    record_reindex_error(db, "s", RuntimeError("rebuild could not restore the files"))
+    db.commit()
+    service = RemoteIngestService(db, Search())
+
+    await _finish_scan(db, service, mode, full=False)
+    assert reindex_errors(db)["s"]["message"] == "rebuild could not restore the files"
+
+    await _finish_scan(db, service, mode, full=True)
     assert "s" not in reindex_errors(db)
 
 

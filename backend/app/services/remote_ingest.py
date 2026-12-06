@@ -54,6 +54,10 @@ def remote_document_id(source_id: str, path: str) -> str:
     return f"{source_id}--{remote_path_hash(path)[:12]}"
 
 
+def _is_full_scan(job: AgentJob) -> bool:
+    return bool(json.loads(job.payload).get("full"))
+
+
 class RemoteIngestService:
     def __init__(self, db, search_service):
         self.db, self.search_service = db, search_service
@@ -600,7 +604,9 @@ class RemoteIngestService:
             )
             self.db.delete(row)
         self.db.flush()
-        clear_reindex_error(self.db, parent.source_id, commit=False)
+        # an incremental scan only looks at files it already knows, so it can't prove a failed rebuild is fixed
+        if _is_full_scan(parent):
+            clear_reindex_error(self.db, parent.source_id, commit=False)
         return "completed"
 
     def enqueue_staged_server_extractions(
@@ -685,4 +691,5 @@ class RemoteIngestService:
             )
             self.db.delete(row)
         self.db.flush()
-        clear_reindex_error(self.db, job.source_id, commit=False)
+        if _is_full_scan(job):
+            clear_reindex_error(self.db, job.source_id, commit=False)
