@@ -296,6 +296,27 @@ class TestFirstUseReconnect:
         assert len(attempts) == 1
 
     @pytest.mark.asyncio
+    async def test_callers_during_a_slow_first_connect_wait_for_it(self, service, monkeypatch):
+        attempts = []
+
+        def slow_connect(self):
+            attempts.append(True)
+            time.sleep(0.3)
+            self.index = Mock()
+            self.index.add_documents.return_value = _fake_task(task_uid=7)
+            return True
+
+        monkeypatch.setattr(MeilisearchService, "connect", slow_connect)
+
+        first, second = await asyncio.gather(
+            service.index_documents([{"id": "a", "content": "hi"}]),
+            service.index_documents([{"id": "b", "content": "hi"}]),
+        )
+
+        assert first["task_uid"] == 7 and second["task_uid"] == 7
+        assert len(attempts) == 1
+
+    @pytest.mark.asyncio
     async def test_reconnect_attempts_are_spaced_out_while_meilisearch_is_down(self, service, monkeypatch):
         attempts = []
 

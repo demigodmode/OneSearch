@@ -7,6 +7,7 @@ Meilisearch client wrapper and document indexing
 
 import asyncio
 import logging
+import threading
 import time
 from typing import Any
 
@@ -65,7 +66,9 @@ class MeilisearchService:
         self.client: Client | None = None
         self.health_client: Client | None = None
         self.index: Index | None = None
-        self._last_connect_attempt: float | None = None
+        self._last_failed_connect: float | None = None
+        # requests that arrive during a first connect wait here and use its result
+        self._connect_lock = threading.Lock()
 
     def connect(self) -> bool:
         """
@@ -114,13 +117,20 @@ class MeilisearchService:
         has nothing to rebuild, so nothing else would retry it. Raises if still unavailable.
         """
         if self.index is None:
-            now = time.monotonic()
-            last = self._last_connect_attempt
-            if last is None or now - last >= RECONNECT_COOLDOWN_SECONDS:
-                self._last_connect_attempt = now
-                await asyncio.to_thread(self.connect)
+            await asyncio.to_thread(self._connect_on_first_use)
         if self.index is None:
             raise RuntimeError("Index not initialized")
+
+    def _connect_on_first_use(self) -> None:
+        with self._connect_lock:
+            if self.index is not None:
+                return
+            last = self._last_failed_connect
+            if last is not None and time.monotonic() - last < RECONNECT_COOLDOWN_SECONDS:
+                return
+            # the cooldown only starts once an attempt has actually failed
+            if not self.connect():
+                self._last_failed_connect = time.monotonic()
 
     def _configure_index(self):
         """Configure index settings (searchable, filterable fields)"""
