@@ -15,6 +15,7 @@ from sqlalchemy.pool import StaticPool
 from app.config import settings
 from app.models import Agent, AgentJob, AppSetting, Base, IndexedFile, Source
 from app.services import index_rebuild
+from app.services.reindex_errors import reindex_errors
 from app.services.index_rebuild import (
     STATE_KEY,
     IndexRebuildService,
@@ -242,6 +243,18 @@ def test_one_source_failing_does_not_stop_the_rest(engine, db, dispatched):
 
     assert [c["source"] for c in dispatched][:2] == ["explodes", "docs"]
     assert rebuild_status(db)["state"] == "idle"
+
+
+def test_a_source_that_fails_to_rebuild_keeps_its_error_for_the_status_page(engine, db, dispatched):
+    add_source(db, "explodes")
+    add_source(db, "docs")
+
+    assert service(engine, FakeSearch(documents=0)).run_if_needed() is True
+
+    db.expire_all()
+    errors = reindex_errors(db)
+    assert errors["explodes"]["message"] == "boom"
+    assert "docs" not in errors
 
 
 def test_rebuild_does_not_start_when_turned_off(monkeypatch, engine):

@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from ..config import settings
 from ..models import Source, _utcnow
 from ..services.audit_retention import purge_old_audit_events
+from ..services.reindex_errors import clear_reindex_error, record_reindex_error
 from ..services.indexer import IndexingService  # noqa: F401 - legacy patch target
 from ..services.scan_dispatcher import (
     AgentUnavailableError,
@@ -438,6 +439,11 @@ class SchedulerService:
             except (RemoteAgentsDisabledError, AgentUnavailableError):
                 logger.info("Scheduled remote dispatch unavailable for source '%s'", source_id)
                 return
+            except Exception as error:
+                if lock is not None:
+                    db.rollback()
+                    record_reindex_error(db, source_id, error)
+                raise
             finally:
                 loop.close()
             job = self.scheduler.get_job(f"index-{source_id}")
@@ -449,6 +455,8 @@ class SchedulerService:
                     f"Scheduled indexing complete for '{source.name}': {result.successful} indexed, {result.failed} failed"
                 )
             db.commit()
+            if lock is not None:
+                clear_reindex_error(db, source_id)
         finally:
             if lock is not None and lock_acquired:
                 lock.release()

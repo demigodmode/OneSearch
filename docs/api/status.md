@@ -18,6 +18,7 @@ The status response includes per-source counts and scheduling information:
 - `scan_schedule`: the source's cron schedule (e.g., `@daily`, `0 */6 * * *`), or `null` for manual-only
 - `last_scan_at`: when the last scheduled or manual scan completed
 - `indexing`: `true` while a local scan or reindex is running for the source
+- `last_reindex_error`: why the last reindex or scan of a local source failed, as `{"message", "at"}`, or `null`. It's cleared the next time one works.
 - `next_scan_at`: when the next scheduled scan will run
 
 ## Examples
@@ -67,6 +68,8 @@ Example status response:
       "scan_schedule": "0 */6 * * *",
       "last_scan_at": "2026-06-10T20:00:00",
       "next_scan_at": "2026-06-11T00:00:00",
+      "indexing": false,
+      "last_reindex_error": null,
       "failed_files": [
         {
           "path": "/data/documents/broken.pdf",

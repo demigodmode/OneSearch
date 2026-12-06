@@ -29,6 +29,7 @@ function formatDate(isoString: string | null | undefined): string {
 
 // Get source status (with safe defaults for error entries)
 function getSourceHealthStatus(source: SourceStatus): 'healthy' | 'warning' | 'error' {
+  if (source.last_reindex_error) return 'error'
   const failed = source.failed ?? 0
   const successful = source.successful ?? 0
   if (failed > 0 && failed > successful * 0.1) return 'error'
@@ -144,6 +145,15 @@ function SourceStatusCard({ source, index }: { source: SourceStatus; index: numb
                   </span>
                 )}
               </p>
+              {source.last_reindex_error && (
+                <p className="mt-1 flex items-start gap-1 text-xs text-destructive">
+                  <AlertCircle className="mt-px h-3 w-3 shrink-0" />
+                  <span>
+                    Last reindex failed: {source.last_reindex_error.message} &middot;{' '}
+                    {formatDate(source.last_reindex_error.at)}
+                  </span>
+                </p>
+              )}
             </div>
           </div>
 
@@ -281,8 +291,9 @@ export default function StatusPage() {
         <Alert role="note" className="mb-8">
           <AlertDescription>
             {statusData.waiting_for_agents.length}{' '}
-            {statusData.waiting_for_agents.length === 1 ? 'source' : 'sources'} will rebuild when their
-            agent is back online:
+            {statusData.waiting_for_agents.length === 1
+              ? 'source will rebuild when its agent is back online:'
+              : 'sources will rebuild when their agent is back online:'}
             <ul className="mt-2 list-disc pl-5">
               {statusData.waiting_for_agents.map((source) => (
                 <li key={source.source_id}>

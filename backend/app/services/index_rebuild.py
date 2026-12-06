@@ -26,6 +26,7 @@ from .agent_auth import effective_agent_status
 from .agent_jobs import AgentJobService
 from .app_settings import AppSettingsService
 from .scan_dispatcher import AgentUnavailableError, RemoteAgentsDisabledError, ScanDispatcher
+from .reindex_errors import clear_reindex_error, record_reindex_error
 from .scheduler import get_source_lock
 
 logger = logging.getLogger(__name__)
@@ -261,10 +262,12 @@ class IndexRebuildService:
             self._dispatch(db, source_id)
             source.last_scan_at = datetime.now(timezone.utc).replace(tzinfo=None)
             db.commit()
+            clear_reindex_error(db, source_id)
             logger.info("Rebuilt search index for source '%s'", source_id)
-        except Exception:
+        except Exception as error:
             db.rollback()
             logger.exception("Rebuilding source '%s' failed, moving on", source_id)
+            record_reindex_error(db, source_id, error)
         finally:
             lock.release()
         return None

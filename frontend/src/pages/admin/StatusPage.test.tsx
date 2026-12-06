@@ -52,6 +52,24 @@ describe('StatusPage next scan', () => {
   })
 })
 
+describe('StatusPage reindex errors', () => {
+  it('shows why the last reindex of a source failed', () => {
+    mockSources = [{
+      ...base,
+      source_id: 'docs',
+      last_reindex_error: { message: 'Root path does not exist: /data/gone', at: '2026-11-01T10:00:00Z' },
+    }]
+    renderStatus()
+    expect(screen.getByText(/Last reindex failed: Root path does not exist: \/data\/gone/)).toBeInTheDocument()
+  })
+
+  it('says nothing when the last reindex worked', () => {
+    mockSources = [{ ...base, source_id: 'docs', last_reindex_error: null }]
+    renderStatus()
+    expect(screen.queryByText(/Last reindex failed/)).not.toBeInTheDocument()
+  })
+})
+
 describe('StatusPage legacy mode note', () => {
   it('shows the deprecation note with a link to the migration guide in legacy mode', () => {
     mockSources = []
@@ -114,13 +132,13 @@ describe('StatusPage waiting for agents note', () => {
   it('uses the singular for one source', () => {
     mockWaiting = [{ source_id: 'photos', source_name: 'Photos', agent_id: 'a1', agent_name: 'nas-box' }]
     renderStatus()
-    expect(screen.getByRole('note')).toHaveTextContent('1 source will rebuild when their agent is back online')
+    expect(screen.getByRole('note')).toHaveTextContent('1 source will rebuild when its agent is back online')
   })
 
   it('hides the note when no source is waiting', () => {
     mockWaiting = []
     renderStatus()
-    expect(screen.queryByText(/will rebuild when their agent/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/will rebuild when (its|their) agent/)).not.toBeInTheDocument()
   })
 })
 

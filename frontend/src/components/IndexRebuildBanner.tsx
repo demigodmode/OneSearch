@@ -13,7 +13,7 @@ export function IndexRebuildBanner() {
   if (!data || data.state !== 'running') return null
 
   const details = [`${data.completed_sources} of ${data.total_sources} sources done`]
-  if (data.waiting_sources > 0) details.push(`${data.waiting_sources} waiting for their agent`)
+  if (data.waiting_sources > 0) details.push(`${data.waiting_sources} waiting for ${data.waiting_sources === 1 ? 'its' : 'their'} agent`)
 
   return (
     <div role="status" className="border-b border-border/50 bg-brand/10 text-sm text-foreground">

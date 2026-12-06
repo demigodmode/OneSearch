@@ -18,6 +18,7 @@ from ..services.indexer import IndexingService
 from ..services.scheduler import get_source_lock
 from ..services.search import SearchService, meili_service
 from ..services.index_rebuild import index_empty_without_rebuild, rebuild_status, sources_waiting_for_agents
+from ..services.reindex_errors import reindex_errors
 from .auth import require_admin, require_signed_in
 
 logger = logging.getLogger(__name__)
@@ -58,6 +59,7 @@ async def get_status(db: Session = Depends(get_db), current_user: User = Depends
     sources = db.execute(stmt).scalars().all()
 
     # Get status for each source
+    errors = reindex_errors(db)
     status_list = []
     for source in sources:
         try:
@@ -67,6 +69,7 @@ async def get_status(db: Session = Depends(get_db), current_user: User = Depends
                 getattr(source, "location_type", "local") != "agent"
                 and get_source_lock(source.id).locked()
             )
+            source_status["last_reindex_error"] = errors.get(source.id)
             status_list.append(source_status)
         except Exception:
             logger.exception("Failed to get status for source %s", source.id)

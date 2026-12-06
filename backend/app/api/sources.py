@@ -46,6 +46,7 @@ from ..services.app_settings import AppSettingsService
 from ..services.audit import AuditAction, AuditTarget, record_event
 from ..services.indexer import IndexingService
 from ..services.local_browse import LocalBrowseError, list_local_directories
+from ..services.reindex_errors import clear_reindex_error, record_reindex_error
 from ..services.scan_dispatcher import (
     AgentUnavailableError,
     RemoteAgentsDisabledError,
@@ -1082,6 +1083,8 @@ async def delete_source(
             detail="Failed to remove source data; try again.",
         ) from error
 
+    # source ids can be reused, so don't leave an old failure behind for the next one
+    clear_reindex_error(db, source_id)
     logger.info(f"Deleted source: {source_id} ({indexed_files_count} indexed files removed)")
 
     return None
@@ -1103,13 +1106,16 @@ def _run_local_reindex(engine, source_id: str, full: bool, lock: threading.Lock)
         if source is not None:
             source.last_scan_at = datetime.now(timezone.utc).replace(tzinfo=None)
             db.commit()
+        clear_reindex_error(db, source_id)
         logger.info(
             f"Reindex complete for '{source_id}': "
             f"{stats.successful} successful, {stats.failed} failed, {stats.skipped} skipped"
         )
-    except Exception:
+    except Exception as error:
         db.rollback()
         logger.exception(f"Reindexing failed for source '{source_id}'")
+        # the 202 is long gone, so the Status page is the only place this can show up
+        record_reindex_error(db, source_id, error)
     finally:
         db.close()
         lock.release()

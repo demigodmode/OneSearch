@@ -77,7 +77,7 @@ If that conversion fails, OneSearch deletes the old index and rebuilds it from y
 
 The image is bigger than before, because the new Meilisearch binary is.
 
-Once 1.9.0 has converted the index, older versions can't read it and search won't start. If you need to go back to 1.8.x, stop OneSearch, delete the index volume, start the older image, then run a **Full reindex** on each source:
+Once 1.9.0 has converted the index, an older OneSearch can't read it and won't start at all, so the whole app is down, not just search. If you need to go back to 1.8.x, stop OneSearch, delete the index volume, start the older image, then run a **Full reindex** on each source:
 
 ```bash
 docker compose down

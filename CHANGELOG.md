@@ -24,10 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Full reindex on a big local source kept the dialog spinning and then showed "Could not start the full reindex" after a minute, even though the reindex was still running. (#348)
+  Reindexing now carries on in the background, and if it fails, the Status page says why on that source until the next reindex works. Scheduled scans and the automatic index rebuild report failures there too.
 
 ### Upgrade notes
 
-- After upgrading, older versions can't read the converted index. Going back to 1.8.x means deleting the index volume and running a full reindex on each source. The [upgrade notes](https://onesearch.readthedocs.io/en/latest/getting-started/upgrading/#upgrading-to-190) have the commands.
+- After upgrading, older versions can't read the converted index and won't start on it. Going back to 1.8.x means deleting the index volume and running a full reindex on each source. The [upgrade notes](https://onesearch.readthedocs.io/en/latest/getting-started/upgrading/#upgrading-to-190) have the commands.
 
 ---
 

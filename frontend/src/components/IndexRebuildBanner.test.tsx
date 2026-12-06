@@ -52,6 +52,12 @@ describe('IndexRebuildBanner', () => {
     expect(screen.getByRole('status')).toHaveTextContent('2 waiting for their agent')
   })
 
+  it('says its agent when one source is waiting', () => {
+    rebuild = running({ completed_sources: 1, waiting_sources: 1 })
+    render(<IndexRebuildBanner />)
+    expect(screen.getByRole('status')).toHaveTextContent('1 waiting for its agent')
+  })
+
   it('leaves out the waiting count when nothing is waiting', () => {
     rebuild = running()
     render(<IndexRebuildBanner />)

@@ -169,3 +169,82 @@ def test_status_shows_a_local_source_as_indexing_while_it_runs(client, local_sou
 
     row = next(s for s in client.get("/api/status").json()["sources"] if s["source_id"] == "docs")
     assert row["indexing"] is False
+
+
+def status_of(client, source_id):
+    sources_ = client.get("/api/status").json()["sources"]
+    return next(s for s in sources_ if s["source_id"] == source_id)
+
+
+def test_a_failed_background_reindex_shows_on_status_until_the_next_one_works(
+    client, local_source, dispatcher
+):
+    dispatcher.release.set()
+    assert status_of(client, "docs")["last_reindex_error"] is None
+
+    dispatcher.error = FileNotFoundError("Root path does not exist: /data/gone")
+    assert client.post("/api/sources/docs/reindex").status_code == 202
+    wait_until_unlocked("docs")
+
+    error = status_of(client, "docs")["last_reindex_error"]
+    assert error["message"] == "Root path does not exist: /data/gone"
+    assert error["at"]
+
+    dispatcher.error = None
+    assert client.post("/api/sources/docs/reindex").status_code == 202
+    wait_until_unlocked("docs")
+
+    assert status_of(client, "docs")["last_reindex_error"] is None
+
+
+def test_a_failed_scheduled_scan_shows_on_status_until_the_next_one_works(
+    client, db_session, local_source, monkeypatch
+):
+    from datetime import datetime, timezone
+    from unittest.mock import Mock
+
+    from app.services import scheduler as scheduler_module
+    from app.services.scheduler import SchedulerService
+
+    FakeDispatcher.calls = []
+    FakeDispatcher.release = threading.Event()
+    FakeDispatcher.release.set()
+    FakeDispatcher.error = FileNotFoundError("Root path does not exist: /data/gone")
+    monkeypatch.setattr(scheduler_module, "ScanDispatcher", FakeDispatcher)
+
+    svc = SchedulerService(db_session.get_bind())
+    svc._session_factory = Mock(return_value=db_session)
+    svc.scheduler = Mock()
+    svc.scheduler.get_job.return_value = Mock(next_run_time=datetime.now(timezone.utc))
+
+    with pytest.raises(FileNotFoundError):
+        svc._run_indexing_job("docs")
+    assert status_of(client, "docs")["last_reindex_error"]["message"] == (
+        "Root path does not exist: /data/gone"
+    )
+
+    FakeDispatcher.error = None
+    svc._run_indexing_job("docs")
+    assert status_of(client, "docs")["last_reindex_error"] is None
+
+
+def test_deleting_a_source_forgets_its_reindex_error(client, db_session, local_source, dispatcher, monkeypatch):
+    from app.services import source_cleanup
+    from app.services.reindex_errors import reindex_errors
+
+    async def fake_purge(source, db, scheduler=None):
+        db.delete(source)
+        db.commit()
+
+    monkeypatch.setattr(source_cleanup, "purge_source", fake_purge)
+    dispatcher.release.set()
+    dispatcher.error = RuntimeError("share went away")
+    assert client.post("/api/sources/docs/reindex").status_code == 202
+    wait_until_unlocked("docs")
+    db_session.expire_all()
+    assert "docs" in reindex_errors(db_session)
+
+    assert client.delete("/api/sources/docs").status_code == 204
+
+    db_session.expire_all()
+    assert "docs" not in reindex_errors(db_session)
