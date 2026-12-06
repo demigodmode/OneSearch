@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, update
 from sqlalchemy.orm import Session
 
 from ..config import settings
@@ -99,6 +99,9 @@ class IndexingService:
         """
         self.db = db
         self.search_service = search_service
+        # Rows added in this run. They stay unflushed so the writer lock isn't held for the
+        # whole scan, which means a lookup by path can't see them through the session.
+        self._pending_rows: dict[tuple[str, str], IndexedFile] = {}
 
     async def index_source(self, source_id: str, full: bool = False) -> IndexingStats:
         """
@@ -136,20 +139,28 @@ class IndexingService:
         if not root_path.is_dir():
             raise ValueError(f"Root path is not a directory: {source.root_path}")
 
+        self._pending_rows = {}
+
         # Full reindex: clear existing documents to handle migration or fix corruption
         if full:
-            # Metadata goes first and is committed. If the engine's delete times out and
-            # lands later, the rows must not still say these files are indexed. The next
-            # scan then treats everything as new.
+            # Keep the paths we know about. Marking the rows unconfirmed (and committing) means a
+            # reset that fails or times out still leaves the next scan able to remove deleted files.
+            # Rows are only dropped once the engine confirms the reset.
             from sqlalchemy import delete
 
-            self.db.execute(delete(IndexedFile).where(IndexedFile.source_id == source_id))
+            self.db.execute(
+                update(IndexedFile)
+                .where(IndexedFile.source_id == source_id)
+                .values(status="unconfirmed", error_message="full reset not confirmed")
+            )
             self.db.commit()
             # Not caught: if the reset fails, the run must fail too
             escaped_id = json.dumps(source_id)
             await self.search_service.delete_documents_by_filter_confirmed(
                 f"source_id = {escaped_id}", timeout_ms=INDEX_TASK_WAIT_MS
             )
+            self.db.execute(delete(IndexedFile).where(IndexedFile.source_id == source_id))
+            self.db.commit()
             logger.info(f"Full reindex: cleared existing documents for source '{source_id}'")
 
         try:
@@ -515,22 +526,12 @@ class IndexingService:
         """
         Retry indexing a single failed file.
 
-        Returns one of: success, skipped, failed.
+        Returns one of: success, skipped, failed, unconfirmed. Same outcome rules as the batch
+        path: an engine rejection marks the file failed and removes its old entry, while an
+        unknown outcome (timeout, lost connection) only marks it unconfirmed and deletes nothing.
         """
         try:
             document = await self._extract_document(file_path, source.id, source.name)
-            if document is None:
-                self._update_indexed_file(
-                    source.id,
-                    file_path,
-                    status="skipped",
-                    error="Unsupported file type",
-                )
-                return "skipped"
-
-            await self.search_service.index_documents_confirmed([document], timeout_ms=INDEX_TASK_WAIT_MS)
-            self._update_indexed_file(source.id, file_path, status="success")
-            return "success"
         except Exception as e:
             logger.warning(
                 f"Failed to clean failed file '{Path(file_path).name}': {type(e).__name__}: {e}",
@@ -539,6 +540,32 @@ class IndexingService:
             self._update_indexed_file(source.id, file_path, status="failed", error=str(e))
             await self._remove_stale_document(source.id, file_path)
             return "failed"
+
+        if document is None:
+            self._update_indexed_file(
+                source.id,
+                file_path,
+                status="skipped",
+                error="Unsupported file type",
+            )
+            return "skipped"
+
+        try:
+            await self.search_service.index_documents_confirmed([document], timeout_ms=INDEX_TASK_WAIT_MS)
+        except IndexTaskFailedError as e:
+            logger.warning(f"Meilisearch rejected '{Path(file_path).name}': {e}")
+            self._update_indexed_file(source.id, file_path, status="failed", error=str(e))
+            await self._remove_stale_document(source.id, file_path)
+            return "failed"
+        except Exception as e:
+            logger.warning(f"Could not confirm '{Path(file_path).name}': {type(e).__name__}: {e}")
+            self._update_indexed_file(
+                source.id, file_path, status="unconfirmed", error=f"batch outcome not confirmed: {e}"
+            )
+            return "unconfirmed"
+
+        self._update_indexed_file(source.id, file_path, status="success")
+        return "success"
 
     def _update_indexed_file(
         self, source_id: str, file_path: str, status: str = "success", error: str | None = None
@@ -574,13 +601,15 @@ class IndexingService:
             status = "failed"
             error = error or f"File access error: {str(e)}"
 
-        # Batch outcomes are written while the file's insert may still be pending. Flush first,
-        # or this lookup misses it and adds a second row (sessions here run with autoflush off).
-        self.db.flush()
-        stmt = select(IndexedFile).where(
-            IndexedFile.source_id == source_id, IndexedFile.path == file_path
-        )
-        indexed_file = self.db.execute(stmt).scalar_one_or_none()
+        # A row added earlier in this run may not be flushed yet, so check our own map first.
+        # Flushing here would take SQLite's writer lock for the rest of the scan.
+        key = (source_id, file_path)
+        indexed_file = self._pending_rows.get(key)
+        if indexed_file is None:
+            stmt = select(IndexedFile).where(
+                IndexedFile.source_id == source_id, IndexedFile.path == file_path
+            )
+            indexed_file = self.db.execute(stmt).scalar_one_or_none()
 
         if indexed_file:
             # Update existing record
@@ -601,6 +630,7 @@ class IndexingService:
                 error_message=error,
             )
             self.db.add(indexed_file)
+            self._pending_rows[key] = indexed_file
 
     async def _remove_stale_document(self, source_id: str, file_path: str) -> None:
         """Drop the old index entry for a file that can no longer be indexed"""

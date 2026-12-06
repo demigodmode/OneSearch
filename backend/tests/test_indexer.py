@@ -843,8 +843,9 @@ class TestConfirmedBatches:
             await IndexingService(db_session, mock_search_service).index_source("reset_src", full=True)
 
         mock_search_service.index_documents.assert_not_awaited()
-        # rows are cleared before the engine delete, so a failed reset can't leave them claiming indexed files
-        assert db_session.query(IndexedFile).filter_by(source_id="reset_src").count() == 0
+        # paths are kept (unconfirmed) so the next scan can still remove files deleted since
+        statuses = [r.status for r in db_session.query(IndexedFile).filter_by(source_id="reset_src")]
+        assert statuses == ["unconfirmed"]
 
     @pytest.mark.asyncio
     @patch('app.services.indexer.FileScanner')
@@ -1046,44 +1047,123 @@ class TestUnknownBatchOutcome:
             assert set(statuses.values()) == {"success"}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("reset_error", [
+        RuntimeError("Meilisearch delete task did not succeed: failed"),
+        TimeoutError("reset did not finish"),
+    ], ids=["never-reached-engine", "timed-out"])
     @patch('app.services.indexer.FileScanner')
-    async def test_reset_that_times_out_leaves_no_rows_claiming_indexed(
-        self, mock_scanner_class, db_session, mock_search_service, test_directory
+    async def test_failed_reset_keeps_paths_so_next_scan_removes_deleted_files(
+        self, mock_scanner_class, reset_error, db_session, mock_search_service, test_directory
     ):
-        files = [str(test_directory / "file1.txt"), str(test_directory / "file2.txt")]
-        self._scanner(mock_scanner_class, files)
-        self._add_source(db_session, "reset_timeout", test_directory)
-        db_session.add(IndexedFile(
-            source_id="reset_timeout", path=files[0], size_bytes=1,
-            modified_at=datetime.now(timezone.utc).replace(tzinfo=None),
-            indexed_at=datetime.now(timezone.utc).replace(tzinfo=None), status="success",
-        ))
+        kept_file = str(test_directory / "file1.txt")
+        gone_file = str(test_directory / "gone.txt")
+        self._scanner(mock_scanner_class, [kept_file, str(test_directory / "file2.txt")])
+        self._add_source(db_session, "reset_fail", test_directory)
+        for path in (kept_file, gone_file):
+            db_session.add(IndexedFile(
+                source_id="reset_fail", path=path, size_bytes=1,
+                modified_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                indexed_at=datetime.now(timezone.utc).replace(tzinfo=None), status="success",
+            ))
         db_session.commit()
-        rows_when_delete_ran = []
+        unconfirmed_when_delete_ran = []
 
-        async def reset_times_out(filter_str, timeout_ms=30000):
-            # the rows must already be committed when the engine delete is sent
-            rows_when_delete_ran.append(
-                Session(bind=db_session.get_bind()).query(IndexedFile).filter_by(source_id="reset_timeout").count()
+        async def failing_reset(filter_str, timeout_ms=30000):
+            # the marked rows must already be committed when the engine reset is sent
+            unconfirmed_when_delete_ran.append(
+                Session(bind=db_session.get_bind()).query(IndexedFile)
+                .filter_by(source_id="reset_fail", status="unconfirmed").count()
             )
-            raise TimeoutError("reset did not finish")
+            raise reset_error
 
-        mock_search_service.delete_documents_by_filter_confirmed.side_effect = reset_times_out
+        mock_search_service.delete_documents_by_filter_confirmed.side_effect = failing_reset
 
-        with pytest.raises(TimeoutError):
-            await IndexingService(db_session, mock_search_service).index_source("reset_timeout", full=True)
+        with pytest.raises(type(reset_error)):
+            await IndexingService(db_session, mock_search_service).index_source("reset_fail", full=True)
 
-        assert rows_when_delete_ran == [0]
-        assert db_session.query(IndexedFile).filter_by(source_id="reset_timeout").count() == 0
+        assert unconfirmed_when_delete_ran == [2]
+        rows = db_session.query(IndexedFile).filter_by(source_id="reset_fail").all()
+        assert {r.path: r.status for r in rows} == {kept_file: "unconfirmed", gone_file: "unconfirmed"}
 
-        # the delete lands later, and the next scan indexes everything again
+        # the next scan knows gone.txt's path, so it deletes it, and sends the unconfirmed file again
         mock_search_service.delete_documents_by_filter_confirmed.side_effect = None
         mock_search_service.index_documents.reset_mock()
-        stats = await IndexingService(db_session, mock_search_service).index_source("reset_timeout")
+        mock_search_service.delete_document.reset_mock()
+        await IndexingService(db_session, mock_search_service).index_source("reset_fail")
 
-        assert stats.new_files == 2
-        submitted = sum(len(c.args[0]) for c in mock_search_service.index_documents.await_args_list)
-        assert submitted == 2
+        mock_search_service.delete_document.assert_awaited_once_with(document_id_for_path("reset_fail", gone_file))
+        resent = [d.path for c in mock_search_service.index_documents.await_args_list for d in c.args[0]]
+        assert kept_file in resent
+        assert db_session.query(IndexedFile).filter_by(source_id="reset_fail", path=gone_file).count() == 0
+        statuses = {r.path: r.status for r in db_session.query(IndexedFile).filter_by(source_id="reset_fail")}
+        assert set(statuses.values()) == {"success"}
+
+    @pytest.mark.asyncio
+    async def test_retry_that_times_out_is_unconfirmed_and_deletes_nothing(
+        self, db_session, mock_search_service, test_directory
+    ):
+        file_path = str(test_directory / "file1.txt")
+        source = self._source_row(db_session, "retry_unknown", test_directory)
+        db_session.add(IndexedFile(
+            source_id="retry_unknown", path=file_path, size_bytes=1, status="failed",
+            modified_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            indexed_at=datetime.now(timezone.utc).replace(tzinfo=None),
+        ))
+        db_session.commit()
+        mock_search_service.index_documents_confirmed.side_effect = TimeoutError("waited too long")
+
+        result = await IndexingService(db_session, mock_search_service).retry_failed_file(source, file_path)
+
+        assert result == "unconfirmed"
+        mock_search_service.delete_document.assert_not_awaited()
+        mock_search_service.delete_documents_confirmed.assert_not_awaited()
+        row = db_session.query(IndexedFile).filter_by(source_id="retry_unknown").one()
+        assert row.status == "unconfirmed"
+
+    @pytest.mark.asyncio
+    async def test_retry_rejected_by_engine_is_failed_and_its_old_entry_is_removed(
+        self, db_session, mock_search_service, test_directory
+    ):
+        file_path = str(test_directory / "file1.txt")
+        source = self._source_row(db_session, "retry_rejected", test_directory)
+        db_session.add(IndexedFile(
+            source_id="retry_rejected", path=file_path, size_bytes=1, status="unconfirmed",
+            modified_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            indexed_at=datetime.now(timezone.utc).replace(tzinfo=None),
+        ))
+        db_session.commit()
+        mock_search_service.index_documents_confirmed.side_effect = IndexTaskFailedError("disk full")
+
+        result = await IndexingService(db_session, mock_search_service).retry_failed_file(source, file_path)
+
+        assert result == "failed"
+        mock_search_service.delete_document.assert_awaited_once_with(document_id_for_path("retry_rejected", file_path))
+        row = db_session.query(IndexedFile).filter_by(source_id="retry_rejected").one()
+        assert row.status == "failed"
+
+    @staticmethod
+    def _source_row(db, source_id, root):
+        source = Source(
+            id=source_id, name=source_id, root_path=str(root),
+            include_patterns=json.dumps(["**/*.txt"]), exclude_patterns=json.dumps([]),
+        )
+        db.add(source)
+        db.commit()
+        return source
+
+    @staticmethod
+    def _add_source(db, source_id, root):
+        db.add(Source(
+            id=source_id, name=source_id, root_path=str(root),
+            include_patterns=json.dumps(["**/*.txt"]), exclude_patterns=json.dumps([]),
+        ))
+        db.commit()
+
+    @staticmethod
+    def _scanner(mock_scanner_class, files):
+        mock_scanner = Mock()
+        mock_scanner.scan.return_value = files
+        mock_scanner_class.return_value = mock_scanner
 
 
 class TestMetadataRowsWithoutAutoflush:
@@ -1122,6 +1202,63 @@ class TestMetadataRowsWithoutAutoflush:
         rows = unflushed_session.query(IndexedFile).filter_by(source_id="rows_src").all()
         assert len(rows) == 1
         assert rows[0].status in {"failed", "unconfirmed"}
+
+
+class TestRunHoldsNoWriterLock:
+    """Recorded files stay unflushed until the run commits, so other sessions can still write"""
+
+    @pytest.mark.asyncio
+    @patch('app.services.indexer.FileScanner')
+    async def test_other_session_can_commit_while_task_confirmation_is_pending(
+        self, mock_scanner_class, tmp_path, mock_search_service, monkeypatch
+    ):
+        from sqlalchemy.exc import OperationalError
+
+        from app.config import settings
+        monkeypatch.setattr(settings, "meilisearch_batch_size", 1)
+        root = tmp_path / "docs"
+        root.mkdir()
+        files = [str(root / "a.txt"), str(root / "b.txt")]
+        for f in files:
+            Path(f).write_text(f"text of {f}")
+        mock_scanner = Mock()
+        mock_scanner.scan.return_value = files
+        mock_scanner_class.return_value = mock_scanner
+
+        engine = create_engine(f"sqlite:///{tmp_path / 'onesearch.db'}", connect_args={"timeout": 0.5})
+        Base.metadata.create_all(engine)
+        make_session = sessionmaker(bind=engine, autoflush=False)
+        worker_db = make_session()
+        other_db = make_session()
+        try:
+            worker_db.add(Source(
+                id="lock_src", name="Lock", root_path=str(root),
+                include_patterns=json.dumps(["**/*.txt"]), exclude_patterns=json.dumps([]),
+            ))
+            worker_db.commit()
+            other_writes = []
+
+            async def wait_while_other_session_writes(task_uid, timeout_ms=30000):
+                # both files are recorded but the run hasn't committed yet
+                try:
+                    other_db.add(AppSetting(key=f"unrelated-{len(other_writes)}", value="written during scan"))
+                    other_db.commit()
+                    other_writes.append("ok")
+                except OperationalError as e:
+                    other_db.rollback()
+                    other_writes.append(str(e))
+
+            mock_search_service.wait_for_index_task.side_effect = wait_while_other_session_writes
+            await IndexingService(worker_db, mock_search_service).index_source("lock_src")
+
+            assert other_writes and all(w == "ok" for w in other_writes)
+            rows = worker_db.query(IndexedFile).filter_by(source_id="lock_src").all()
+            assert sorted(r.path for r in rows) == sorted(files)
+            assert {r.status for r in rows} == {"success"}
+        finally:
+            worker_db.close()
+            other_db.close()
+            engine.dispose()
 
 
 class TestBatchWindowMemory:
