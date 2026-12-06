@@ -25,7 +25,8 @@ class ScanDispatcher:
         self.search_service = search_service
 
     async def dispatch(self, source_id: str, reason: str, full: bool = False):
-        source = self.db.get(Source, source_id)
+        # populate_existing: the caller's session may hold a copy from before a delete
+        source = self.db.get(Source, source_id, populate_existing=True)
         if source is None:
             raise SourceNotFoundError(source_id)
         if getattr(source, "location_type", "local") != "agent":

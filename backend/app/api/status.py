@@ -16,7 +16,7 @@ from ..config import legacy_meili_mode
 from ..db.database import get_db
 from ..models import Source, User
 from ..services.indexer import IndexingService
-from ..services.scheduler import get_source_lock
+from ..services.scheduler import source_lock_held
 from ..services.search import SearchService, meili_service
 from ..services.index_rebuild import (
     index_empty_without_rebuild,
@@ -35,7 +35,7 @@ router = APIRouter(prefix="/api", tags=["status"])
 def _with_run_state(source, source_status: dict, errors: dict) -> dict:
     """Add the live run flag and the last background failure. Shared by both status endpoints."""
     source_status["indexing"] = (
-        getattr(source, "location_type", "local") != "agent" and get_source_lock(source.id).locked()
+        getattr(source, "location_type", "local") != "agent" and source_lock_held(source.id)
     )
     source_status["last_reindex_error"] = errors.get(source.id)
     return source_status
