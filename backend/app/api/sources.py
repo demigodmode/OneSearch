@@ -1280,12 +1280,15 @@ async def clear_stale_failed_files(
             if not Path(indexed_file.path).exists() or indexed_file.path not in current_files:
                 path_hash = hashlib.sha256(indexed_file.path.encode()).hexdigest()[:12]
                 doc_id = f"{source_id}--{path_hash}"
+                # Keep the row unless the delete is confirmed, so a failed delete is retried next time
                 try:
-                    await meili_service.delete_document(doc_id)
+                    await meili_service.delete_document_confirmed(doc_id)
                 except Exception as e:
                     logger.warning(
                         f"Meilisearch delete failed for stale failed file {indexed_file.path}: {e}"
                     )
+                    still_failed += 1
+                    continue
                 db.delete(indexed_file)
                 cleared += 1
                 continue
