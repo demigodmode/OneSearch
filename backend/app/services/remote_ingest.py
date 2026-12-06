@@ -116,12 +116,48 @@ class RemoteIngestService:
                 indexed.setdefault(item.path, item)
         return indexed
 
-    def _mark_failed(self, source_id: str, failures: dict[str, str]) -> None:
+    def _mark_failed(self, job_id: str, source_id: str, failures: dict[str, str]) -> None:
         # the old success row would make the next incremental scan skip the file
         if not failures:
             return
-        for row in self._indexed_by_path(source_id, list(failures)).values():
-            row.status, row.error_message = "failed", failures[row.path]
+        indexed = self._indexed_by_path(source_id, list(failures))
+        paths = list(failures)
+        staged = {}
+        for start in range(0, len(paths), 400):
+            for entry in self.db.scalars(
+                select(AgentScanEntry).where(
+                    AgentScanEntry.job_id == job_id,
+                    AgentScanEntry.path.in_(paths[start : start + 400]),
+                )
+            ):
+                staged[entry.path] = entry
+        for path, error in failures.items():
+            row = indexed.get(path)
+            if row is not None:
+                row.status, row.error_message = "failed", error
+                continue
+            # A file with no row yet still needs one, or it counts as failed but never lists.
+            entry = staged.get(path)
+            size_bytes = entry.size_bytes if entry is not None else None
+            modified_ns = entry.modified_at_ns if entry is not None else None
+            self.db.add(
+                IndexedFile(
+                    source_id=source_id,
+                    path=path,
+                    size_bytes=size_bytes,
+                    modified_at=(
+                        None
+                        if modified_ns is None
+                        else datetime.fromtimestamp(
+                            modified_ns // 1_000_000_000, timezone.utc
+                        ).replace(tzinfo=None)
+                    ),
+                    modified_at_ns=modified_ns,
+                    indexed_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                    status="failed",
+                    error_message=error,
+                )
+            )
 
     def _settle_full_error(self, job: AgentJob) -> None:
         failed = self.db.scalar(
@@ -352,6 +388,7 @@ class RemoteIngestService:
             entry.outcome_status = result.status.value
             entry.failure_error = result.error
         self._mark_failed(
+            job_id,
             job.source_id,
             {
                 path: result.error or "extraction failed"
@@ -573,6 +610,7 @@ class RemoteIngestService:
             return "running"
         if any(child.status in {"failed", "cancelled"} for child in children):
             self._mark_failed(
+                parent.id,
                 parent.source_id,
                 {
                     json.loads(child.payload)["path"]: child.error or "remote extraction failed"

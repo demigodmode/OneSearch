@@ -281,6 +281,42 @@ async def test_runtime_stops_after_handling_a_job_without_reclaiming():
 
 
 @pytest.mark.asyncio
+async def test_runtime_keeps_claiming_after_one_job_blows_up():
+    seen = []
+
+    class Client:
+        async def heartbeat(self, *args):
+            pass
+
+        async def claim(self):
+            return f"lease-{len(seen)}"
+
+    async def worker(lease, client):
+        seen.append(lease)
+        if len(seen) == 1:
+            raise ValueError("unsupported job kind")
+
+    await run_runtime(Client(), worker=worker, stopped=lambda: len(seen) >= 2)
+    assert seen == ["lease-0", "lease-1"]
+
+
+@pytest.mark.asyncio
+async def test_runtime_still_stops_when_a_job_reports_revoked():
+    class Client:
+        async def heartbeat(self, *args):
+            pass
+
+        async def claim(self):
+            return "lease"
+
+    async def worker(lease, client):
+        raise AgentRevoked()
+
+    with pytest.raises(AgentRevoked):
+        await run_runtime(Client(), worker=worker)
+
+
+@pytest.mark.asyncio
 async def test_runtime_stop_interrupts_the_idle_floor_wait():
     started = asyncio.Event()
     stopped = asyncio.Event()

@@ -50,7 +50,8 @@ from pydantic import (
 from app.services.extractor_config import choose_extractor
 from app.services.remote_files import RemoteExtractionError, extract_in_process, extraction_process
 
-from .client import AgentAmbiguousResultError, JobConflict, JobLeaseError
+from .client import AgentAmbiguousResultError, AgentError, JobConflict, JobLeaseError
+from .credentials import CredentialError
 from .paths import (
     ConfinedFileMissing,
     PathOutsideAllowedRoots,
@@ -63,6 +64,7 @@ from .paths import (
 )
 from .scan_spool import ScanSpool
 from .scanner import RemoteScanner
+from .update import UpdateError
 
 
 class BatchBuildError(ValueError):
@@ -653,6 +655,20 @@ async def run_scan_job(
         )
     except ScanCancelled:
         return
+    except (AgentError, CredentialError, UpdateError):
+        raise
+    except Exception as error:
+        # One broken scan fails that job only; re-raising would stop the whole agent.
+        await _complete_with_recovery(
+            client,
+            lease,
+            JobCompletion(
+                job_id=lease.id,
+                status=JobStatus.FAILED,
+                reason=JobFailureReason.INTERNAL_ERROR,
+                detail=_safe_failure(error, fallback="scan failed"),
+            ),
+        )
     finally:
         await keeper.close()
 
@@ -748,7 +764,11 @@ async def _run_v3_scan_job(
                         ScanPathOutcome(
                             path=path,
                             status=ScanPathOutcomeStatus.FAILED,
-                            error=_safe_failure(error),
+                            error=(
+                                "file cannot be read safely"
+                                if isinstance(error, PathOutsideAllowedRoots)
+                                else _safe_failure(error)
+                            ),
                         )
                     )
                 else:
@@ -758,7 +778,7 @@ async def _run_v3_scan_job(
                         )
                     else:
                         documents.append(document)
-            rejected = {}
+            rejected, oversized = {}, set()
             builder = StreamingBatchBuilder(
                 lease.id,
                 max_documents=limits.max_batch_documents,
@@ -766,7 +786,13 @@ async def _run_v3_scan_job(
                 batch_prefix=f"{lease.id}:v3:{page.page.sequence}",
             )
             for document in documents:
-                for batch in builder.add(document):
+                try:
+                    emitted = builder.add(document)
+                except OversizedDocumentError:
+                    # Too big for a batch even alone; fail this file, keep the page going.
+                    oversized.add(document.path)
+                    continue
+                for batch in emitted:
                     response = await _submit_or_cancel(
                         keeper,
                         lambda batch=batch: client.submit_batch(lease.id, batch, lease.lease_token),
@@ -783,7 +809,15 @@ async def _run_v3_scan_job(
                 )
                 rejected.update(response.rejected_paths)
             for document in documents:
-                if document.path in rejected:
+                if document.path in oversized:
+                    outcomes.append(
+                        ScanPathOutcome(
+                            path=document.path,
+                            status=ScanPathOutcomeStatus.FAILED,
+                            error="document is too large to index in one batch",
+                        )
+                    )
+                elif document.path in rejected:
                     outcomes.append(
                         ScanPathOutcome(
                             path=document.path,

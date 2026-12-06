@@ -418,6 +418,35 @@ def test_failed_outcomes_mark_the_file_failed_and_skipped_ones_leave_it(paged_jo
     ]
 
 
+def test_failed_outcome_for_a_new_file_still_creates_a_failed_row(paged_job):
+    db, agent, source, job, lease = paged_job
+    service = RemoteIngestService(db, object())
+    page = _page(
+        job,
+        [_file("huge.txt", size=5000, modified_at=10_000_000_000)],
+        final=True,
+    )
+    service.accept_manifest_page(agent.id, job.id, lease.lease_token, page)
+
+    service.accept_page_outcome(
+        agent.id,
+        job.id,
+        lease.lease_token,
+        _outcome(page, [ScanPathOutcome(path="huge.txt", status="failed", error="File too large")]),
+    )
+
+    row = db.scalar(
+        select(IndexedFile).where(
+            IndexedFile.source_id == source.id, IndexedFile.path == "huge.txt"
+        )
+    )
+    assert row is not None
+    assert row.status == "failed" and row.error_message == "File too large"
+    assert row.size_bytes == 5000
+    assert row.modified_at_ns == 10_000_000_000
+    assert row.modified_at == datetime(1970, 1, 1, 0, 0, 10)
+
+
 def test_on_server_scan_accepts_pages_but_rejects_agent_outcomes(paged_job):
     db, agent, source, job, lease = paged_job
     source.processing_mode = job.processing_mode = "on_server"
