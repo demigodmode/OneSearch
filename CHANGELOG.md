@@ -5,7 +5,7 @@ All notable changes to OneSearch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.9.0] - 2026-12-06
 
 The big change is under the hood: OneSearch now ships with Meilisearch v1.59 instead of v1.12. Upgrading is still just pulling the new image. On the first start your existing index is converted in place, and if that fails, OneSearch rebuilds it from your sources by itself. Future Meilisearch updates can convert the index in place too, so they won't need a full reindex.
 
@@ -979,6 +979,7 @@ Milestone 1 complete. All core features are in — search, indexing, auth, sched
 
 ---
 
+[1.9.0]: https://github.com/demigodmode/OneSearch/compare/v1.8.1...v1.9.0
 [1.8.1]: https://github.com/demigodmode/OneSearch/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/demigodmode/OneSearch/compare/v1.7.1...v1.8.0
 [1.7.1]: https://github.com/demigodmode/OneSearch/compare/v1.7.0...v1.7.1
