@@ -53,6 +53,7 @@ def _load_state(db: Session) -> dict[str, Any] | None:
     if not isinstance(state, dict) or not isinstance(state.get("pending"), list):
         return None
     state.setdefault("waiting", [])
+    state.setdefault("existing_jobs", [])
     return state
 
 
@@ -75,6 +76,49 @@ def has_indexed_files(db: Session) -> bool:
 
 def index_is_empty(health: dict[str, Any]) -> bool:
     return health.get("document_count", 0) == 0 and not health.get("is_indexing", False)
+
+
+UPGRADE_ACTION = (
+    "Restart OneSearch so Meilisearch runs the upgrade again. If it keeps failing, stop the "
+    "stack, delete the search index volume, and OneSearch will rebuild the index from your sources."
+)
+
+
+def _field(item: Any, key: str) -> Any:
+    return item.get(key) if isinstance(item, dict) else getattr(item, key, None)
+
+
+def _upgrade_state(search_service) -> tuple[str, Any]:
+    """
+    The in-place upgrade as Meilisearch reports it: "running", "failed", "clear", or
+    "unknown" when the task list can't be read. Unknown must not be taken as clear.
+    """
+    try:
+        tasks = search_service.client.get_tasks({"types": ["upgradeDatabase"], "limit": 20})
+    except Exception:
+        return "unknown", None
+    results = tasks.get("results") if isinstance(tasks, dict) else getattr(tasks, "results", None)
+    results = list(results or [])
+    if any(_field(task, "status") in ("enqueued", "processing") for task in results):
+        return "running", None
+    newest_first = sorted(results, key=lambda task: _field(task, "uid") or 0, reverse=True)
+    if newest_first and _field(newest_first[0], "status") == "failed":
+        return "failed", newest_first[0]
+    return "clear", None
+
+
+def index_upgrade_failure(search_service) -> dict[str, Any] | None:
+    """For the admin Status page: the in-place upgrade failed and the engine is stuck."""
+    state, task = _upgrade_state(search_service)
+    if state != "failed":
+        return None
+    error = _field(task, "error")
+    message = error.get("message") if isinstance(error, dict) else None
+    return {
+        "task_uid": _field(task, "uid"),
+        "message": message or "Meilisearch could not finish upgrading its index",
+        "action": UPGRADE_ACTION,
+    }
 
 
 async def index_empty_without_rebuild(db: Session, search_service) -> bool:
@@ -103,7 +147,8 @@ def _only_waiting_on_offline_agents(db: Session, state: dict[str, Any]) -> bool:
 
 def rebuild_status(db: Session) -> dict[str, Any]:
     """What the UI needs to show a banner while the index is being rebuilt."""
-    state = _load_state(db)
+    state = _load_state(db) if settings.index_auto_rebuild else None
+    # with the rebuild off, a saved checkpoint stays put for when it's turned back on
     if state is None:
         return dict(IDLE)
     total = int(state.get("total", len(state["pending"]) + len(state["waiting"])))
@@ -119,7 +164,7 @@ def rebuild_status(db: Session) -> dict[str, Any]:
 
 def sources_waiting_for_agents(db: Session) -> list[dict[str, Any]]:
     """For the admin Status page: the sources a rebuild is holding until their agent is back."""
-    state = _load_state(db)
+    state = _load_state(db) if settings.index_auto_rebuild else None
     if state is None or not _only_waiting_on_offline_agents(db, state):
         return []
     waiting = []
@@ -138,11 +183,11 @@ def sources_waiting_for_agents(db: Session) -> list[dict[str, Any]]:
 
 
 class IndexRebuildService:
-    def __init__(self, engine, search_service, *, poll_seconds: float = 5.0, wait_seconds: float = 600.0):
+    def __init__(self, engine, search_service, *, poll_seconds: float = 5.0, max_backoff_seconds: float = 60.0):
         self._session_factory = sessionmaker(autocommit=False, autoflush=False, bind=engine)
         self._search = search_service
         self._poll_seconds = poll_seconds
-        self._wait_seconds = wait_seconds
+        self._max_backoff_seconds = max_backoff_seconds
         self._thread: threading.Thread | None = None
 
     def start_in_background(self) -> None:
@@ -161,14 +206,13 @@ class IndexRebuildService:
         try:
             # Nothing may be judged or dispatched until Meilisearch is up and not upgrading,
             # otherwise a resumed rebuild would mark every source done against a dead engine.
-            health = self._wait_for_index()
+            health = self._wait_for_index(db)
             if health is None:
-                logger.warning("Search index not reachable in time, skipping the rebuild check")
                 return False
 
             state = _load_state(db)
             if state is None:
-                if not index_is_empty(health) or not has_indexed_files(db):
+                if not index_is_empty(health):
                     return False
                 source_ids = list(db.scalars(select(Source.id).order_by(Source.created_at)))
                 if not source_ids:
@@ -178,6 +222,10 @@ class IndexRebuildService:
                     "total": len(source_ids),
                     "pending": source_ids,
                     "waiting": [],
+                    # jobs already queued now predate the rebuild and may be missing batches
+                    "existing_jobs": list(db.scalars(
+                        select(AgentJob.id).where(AgentJob.kind == "scan", AgentJob.active_key.is_not(None))
+                    )),
                 }
                 _save_state(db, state)
                 logger.warning(
@@ -207,32 +255,44 @@ class IndexRebuildService:
         finally:
             db.close()
 
-    def _wait_for_index(self) -> dict[str, Any] | None:
-        """Health once Meilisearch is reachable and no in-place upgrade is running, or None."""
-        deadline = time.monotonic() + self._wait_seconds
+    def _wait_for_index(self, db: Session) -> dict[str, Any] | None:
+        """
+        Health once Meilisearch is reachable and its index can be judged, or None when
+        there's nothing to judge. Keeps retrying while a saved rebuild or an indexed
+        library could still need one. A failed upgrade is held, not rebuilt against.
+        """
+        attempt = 0
+        reported_failure = None
         while True:
+            if _load_state(db) is None and not has_indexed_files(db):
+                return None
+            saved = _load_state(db) is not None
             health = self._search.health_check()
             # Health can be "available" before the index is set up, and then the counts are
             # zeros. Only connect() sets the index, so wait for it before trusting the counts.
             if health.get("status") != "available" or self._search.index is None:
                 # the backend can come up before Meilisearch does
                 self._search.connect()
-            elif not self._upgrade_running():
-                return health
-            if time.monotonic() >= deadline:
-                return None
-            time.sleep(self._poll_seconds)
+            else:
+                state, failed = _upgrade_state(self._search)
+                if state == "failed":
+                    uid = _field(failed, "uid")
+                    if uid != reported_failure:
+                        reported_failure = uid
+                        logger.error(
+                            "Meilisearch's in-place upgrade failed (task %s). The index is not "
+                            "rebuilt until it is fixed. %s", uid, UPGRADE_ACTION,
+                        )
+                elif state == "clear":
+                    # zero documents while indexing isn't a reading yet, so look again
+                    if saved or health.get("document_count", 0) > 0 or not health.get("is_indexing", False):
+                        return health
+            self._backoff(attempt)
+            attempt += 1
 
-    def _upgrade_running(self) -> bool:
-        # During an in-place upgrade the index can look empty for a moment.
-        try:
-            tasks = self._search.client.get_tasks(
-                {"types": ["upgradeDatabase"], "statuses": ["enqueued", "processing"]}
-            )
-        except Exception:
-            return False
-        results = tasks.get("results") if isinstance(tasks, dict) else getattr(tasks, "results", None)
-        return bool(results)
+    def _backoff(self, attempt: int) -> None:
+        delay = min(self._poll_seconds * (2 ** min(attempt, 10)), self._max_backoff_seconds)
+        time.sleep(delay)
 
     def _pause(self) -> None:
         time.sleep(self._poll_seconds)
@@ -280,9 +340,10 @@ class IndexRebuildService:
             db.rollback()
             logger.warning("Remote source '%s' waits for its agent (%s)", source_id, type(error).__name__)
             return {"source_id": source_id, "agent_id": agent_id, "job_id": None}
-        except Exception:
+        except Exception as error:
             db.rollback()
             logger.exception("Queueing a rebuild for remote source '%s' failed, moving on", source_id)
+            record_reindex_error(db, source_id, error)
             return None
         return {"source_id": source_id, "agent_id": agent_id, "job_id": job.id}
 
@@ -291,12 +352,12 @@ class IndexRebuildService:
         db.expire_all()
         kept = []
         for entry in state["waiting"]:
-            updated = self._advance_waiting(db, entry)
+            updated = self._advance_waiting(db, state, entry)
             if updated is not None:
                 kept.append(updated)
         state["waiting"] = kept
 
-    def _advance_waiting(self, db: Session, entry: dict[str, Any]) -> dict[str, Any] | None:
+    def _advance_waiting(self, db: Session, state: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any] | None:
         """The entry as it should be kept, or None when it leaves the waiting list."""
         source = db.get(Source, entry["source_id"])
         if source is None or source.location_type != "agent" or source.agent_id != entry["agent_id"]:
@@ -315,26 +376,31 @@ class IndexRebuildService:
                 return None
             if job.status not in TERMINAL_JOB_STATUSES:
                 return entry
-            if _job_is_full(job):
+            if _job_is_full(job) and job.id not in state["existing_jobs"]:
+                # the full reindex the rebuild asked for is over, good or bad
+                if job.status == "completed":
+                    clear_reindex_error(db, source.id)
+                else:
+                    record_reindex_error(db, source.id, RuntimeError(_job_failure_message(job)))
                 return None
-            # Our job was coalesced into a non-full scan that has now finished, so the
-            # full reindex still has to be queued.
-        return self._retry_remote(db, source, entry)
+            # Either coalesced into a non-full scan that has now finished, or a job that was
+            # already queued before the index was lost. Neither restores the batches we need.
+        return self._retry_remote(db, source.id, entry)
 
-    def _retry_remote(self, db: Session, source: Source, entry: dict[str, Any]) -> dict[str, Any]:
+    def _retry_remote(self, db: Session, source_id: str, entry: dict[str, Any]) -> dict[str, Any] | None:
         """Queue the full reindex for a waiting source that has no job yet."""
         try:
-            job = self._dispatch(db, source.id)
+            job = self._dispatch(db, source_id)
             db.commit()
         except (RemoteAgentsDisabledError, AgentUnavailableError):
             db.rollback()
             entry["job_id"] = None
             return entry
-        except Exception:
+        except Exception as error:
             db.rollback()
-            logger.exception("Retrying the rebuild for remote source '%s' failed", source.id)
-            entry["job_id"] = None
-            return entry
+            logger.exception("Retrying the rebuild for remote source '%s' failed", source_id)
+            record_reindex_error(db, source_id, error)
+            return None
         entry["job_id"] = job.id
         return entry
 
@@ -345,6 +411,12 @@ class IndexRebuildService:
         if job is not None and job.status == "pending":
             AgentJobService(db).cancel(job_id)
             db.commit()
+
+
+def _job_failure_message(job: AgentJob) -> str:
+    if job.error:
+        return job.error
+    return "The agent's full reindex was cancelled" if job.status == "cancelled" else "The agent's full reindex failed"
 
 
 def _job_is_full(job: AgentJob) -> bool:
