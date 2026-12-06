@@ -53,8 +53,15 @@ older_than() {
     [ "$1" != "$2" ] && [ "$(printf '%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]
 }
 
-ERR_LOG="$(mktemp)" || exit 1
-trap 'rm -f "$ERR_LOG"' EXIT
+# Only the first megabyte of stderr is kept. The upgrade error comes out at startup,
+# so this is plenty, and the rest is drained so the engine never blocks on a full pipe.
+CAPTURE_BYTES=1048576
+WORK=""
+
+cleanup() {
+    [ -n "$WORK" ] && rm -rf "$WORK"
+}
+trap cleanup EXIT
 
 stopping=false
 child=""
@@ -65,34 +72,77 @@ forward_stop() {
 }
 trap forward_stop TERM INT
 
-run_meilisearch() {
-    local status
-    : > "$ERR_LOG"
-    # stderr still reaches the logs, and a copy is kept to look for upgrade errors
-    "$MEILI_BIN" --db-path "$DB_DIR" --http-addr 127.0.0.1:7700 2> >(tee "$ERR_LOG" >&2) &
-    child=$!
-    wait "$child"
+# Copies stderr to our own stderr as it arrives, and keeps the first CAPTURE_BYTES
+# in $CAPTURE for upgrade_failed.
+copy_stderr() {
+    local line kept=0
+    while [ "$kept" -lt "$CAPTURE_BYTES" ] && { IFS= read -r line || [ -n "$line" ]; }; do
+        printf '%s\n' "$line" >&2
+        printf '%s\n' "$line" >> "$CAPTURE"
+        kept=$((kept + ${#line} + 1))
+    done
+    # past the cap, hand the rest to cat: bash read goes byte by byte on a pipe
+    exec cat >&2
+}
+
+# Waits until the process is really gone. A trapped signal can end a plain wait early.
+wait_for() {
+    local pid=$1 status
+    wait "$pid"
     status=$?
-    # wait comes back early when a trapped signal arrives, so collect the real exit
-    while kill -0 "$child" 2>/dev/null; do
-        wait "$child"
+    while kill -0 "$pid" 2>/dev/null; do
+        wait "$pid"
         status=$?
     done
-    # also waits for the tee, so the copy is complete before we read it
-    wait
     return "$status"
 }
 
-# Only a failed forward upgrade counts. The index has to be from an older version than
-# the engine, and Meilisearch has to have printed an upgrade error. Anything else
-# (bad key, port in use, disk full, a newer index) is left for supervisord to retry.
-upgrade_failed() {
+# True when the index is from an older version than the engine. Only then can a
+# failed upgrade lead to a discard, so only then is stderr captured.
+starts_from_older_index() {
     local index engine
     index="$(index_version)" || return 1
     engine="$(engine_version)" || return 1
-    is_version "$index" && is_version "$engine" || return 1
-    older_than "$index" "$engine" || return 1
-    grep -qi 'upgrad' "$ERR_LOG"
+    is_version "$index" && is_version "$engine" && older_than "$index" "$engine"
+}
+
+run_meilisearch() {
+    local status reader fifo
+    if starts_from_older_index; then
+        if [ -z "$WORK" ]; then
+            WORK="$(mktemp -d)" || exit 1
+        fi
+        CAPTURE="$WORK/stderr.log"
+        fifo="$WORK/stderr.fifo"
+        : > "$CAPTURE"
+        rm -f "$fifo"
+        mkfifo "$fifo" || exit 1
+        copy_stderr < "$fifo" &
+        reader=$!
+        "$MEILI_BIN" --db-path "$DB_DIR" --http-addr 127.0.0.1:7700 2> "$fifo" &
+        child=$!
+        wait_for "$child"
+        status=$?
+        # the reader only ends once every writer has closed stderr, so this is the last line
+        wait_for "$reader"
+    else
+        "$MEILI_BIN" --db-path "$DB_DIR" --http-addr 127.0.0.1:7700 &
+        child=$!
+        wait_for "$child"
+        status=$?
+    fi
+    return "$status"
+}
+
+# Only a recognised Meilisearch upgrade refusal counts. The index has to be from an
+# older version than the engine, and the message has to name this index's version.
+# Anything else (bad key, port in use, disk full, a dump file that's missing) is left
+# for supervisord to retry.
+upgrade_failed() {
+    local index
+    starts_from_older_index || return 1
+    index="$(index_version)" || return 1
+    grep -qF "Database version $index is too old to be upgraded via \`--upgrade-db\`" "$CAPTURE"
 }
 
 status=0
@@ -117,5 +167,5 @@ if ! find "$DB_DIR" -mindepth 1 -delete; then
     exit 1
 fi
 
-rm -f "$ERR_LOG"
+cleanup
 exec "$MEILI_BIN" --db-path "$DB_DIR" --http-addr 127.0.0.1:7700

@@ -89,13 +89,14 @@ Only the index volume goes. Your data volume (sources, users, settings) stays.
 
 If you run the two-container setup (`docker-compose.legacy.yml`), note that legacy mode is deprecated. It still works in 1.9.0, with your current Meilisearch. It will be removed in 2.0.0, so plan the move with [Migrating to managed Meilisearch](migrate-to-managed-meilisearch.md). Admins see a note about this on the Status page. The 1.9.0 legacy compose file moves Meilisearch to v1.59 and converts its index on first start too. That only happens if you replace your compose file with the new one, and it's optional for now.
 
-**Going back, two-container setup.** If you already switched to the 1.9.0 legacy compose file, its Meilisearch has converted the index to v1.59. The 1.8.x version can't read that, so the steps are the same as above, with the legacy names:
+**Going back, two-container setup.** If you already switched to the 1.9.0 legacy compose file, its Meilisearch has converted the index to v1.59. Going back to 1.8.x means going back to Meilisearch v1.12 as well. Keep your own compose file and change only the image pins:
 
 1. Stop the stack: `docker compose down`
-2. Put back your old compose file. If you didn't keep a copy, take `docker-compose.legacy.yml` from the [v1.8.1 tag](https://github.com/demigodmode/OneSearch/blob/v1.8.1/docker-compose.legacy.yml) and save it as your `docker-compose.yml`. In `.env`, pin the app to the old image with `ONESEARCH_IMAGE=ghcr.io/demigodmode/onesearch:1.8.1`.
-3. Find the index volume. In the legacy setup it's called `meilisearch_data`, with your compose project name in front: `docker volume ls | grep meilisearch_data`
-4. Remove that volume: `docker volume rm <that volume>`
-5. Start again with `docker compose up -d`, then run a **Full reindex** on each source.
+2. Open your `docker-compose.yml` and change two image lines. The Meilisearch service goes back to `getmeili/meilisearch:v1.12`. The app goes back to `ghcr.io/demigodmode/onesearch:1.8.1`. You can also set that in `.env` with `ONESEARCH_IMAGE=ghcr.io/demigodmode/onesearch:1.8.1`. Leave the rest of the file alone.
+3. Check your mounts before you remove anything. The app's `volumes:` should still list every source folder you added, like `/mnt/nas/docs:/mnt/nas/docs`. A full reindex reads sources from those paths inside the container, so a missing one fails. Also note your compose project name. It's the folder the stack runs from, unless you set `name:` at the top of the file, and the volume names start with it.
+4. Find the index volume. In the legacy setup it's called `meilisearch_data`, with your project name in front: `docker volume ls | grep meilisearch_data`
+5. Remove that volume: `docker volume rm <that volume>`
+6. Start again with `docker compose up -d`, then run a **Full reindex** on each source.
 
 Keep the app's data volume (`onesearch_data`). It holds your sources, users and settings. Only the Meilisearch index goes.
 
