@@ -7,25 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+The big change is under the hood: OneSearch now ships with Meilisearch v1.59 instead of v1.12. Upgrading is still just pulling the new image. On the first start your existing index is converted in place, and if that fails, OneSearch rebuilds it from your sources by itself. Future Meilisearch updates can convert the index in place too, so they won't need a full reindex.
+
+Going back to 1.8.x after upgrading means deleting the index volume and reindexing. See the [1.9.0 upgrade notes](https://onesearch.readthedocs.io/en/latest/getting-started/upgrading/#upgrading-to-190).
+
 ### Changed
 
-- The bundled search engine is now Meilisearch v1.59 (was v1.12). On the first start it converts your existing index in place, so upgrading is still just pulling the new image. If the conversion fails, OneSearch rebuilds the index from your sources by itself and shows everyone a banner until it's done. The image is larger because of the new binary.
+- The bundled search engine is now Meilisearch v1.59 (was v1.12). Two years of engine updates come with it:
+  - From now on, Meilisearch updates convert the existing index in place. Before, a new engine version meant a dump or a full reindex.
+  - Several memory leaks during indexing are fixed, and indexing uses less memory overall. Meilisearch also respects the container's memory limit now, which helps on small machines like a Raspberry Pi.
+  - The index wastes less disk space over time, thanks to better compaction.
+  - Search is a bit better: typo tolerance fixes, more accurate ranking scores, better German word splitting, and fixes for a few search crashes.
+  - The image is larger because of the new binary.
+- Indexing is faster. In our tests, 200,000 small files on a Raspberry Pi 5 took about 400 s, down from 500 s on 1.8.1.
 - Reindex and Full reindex on the Sources page start in the background now. The dialog closes right away, and the Status page shows the source as indexing until it's done. `onesearch source reindex` says the reindex started instead of waiting for it. (#348)
 - Automatic indexing limits were re-measured on the new Meilisearch. A container with about 3.6 GB now gets 3 indexing threads instead of 4.
+- For agent sources, the Status page no longer offers Clean for failed files. It says to run a full reindex instead, since cleanup runs on the agent.
 
 ### Added
 
-- OneSearch rebuilds the search index by itself when it finds it empty but your sources were indexed before, for example after a lost index volume. `INDEX_AUTO_REBUILD=false` turns that off, and admins then get a Status page note asking for a full reindex. Sources on an offline agent wait for their agent, and admins see which ones on the Status page.
+- OneSearch rebuilds the search index by itself when it finds it empty but your sources were indexed before, for example after a lost index volume. Everyone sees a banner until it's done. `INDEX_AUTO_REBUILD=false` turns that off, and admins then get a Status page note asking for a full reindex. Sources on an offline agent wait for their agent, and admins see which ones on the Status page.
 
 ### Deprecated
 
-- Legacy mode (`docker-compose.legacy.yml`, Meilisearch in its own container) is deprecated and will be removed in 2.0.0. It still works, including with Meilisearch v1.12. Admins see a note on the Status page and a warning in the logs. The legacy compose file now uses Meilisearch v1.59 with in-place conversion, if you choose to replace yours.
+- Legacy mode (`docker-compose.legacy.yml`, Meilisearch in its own container) is deprecated and will be removed in a future version. It still works, including with Meilisearch v1.12. Admins see a note on the Status page and a warning in the logs. The legacy compose file now uses Meilisearch v1.59 with in-place conversion, if you choose to replace yours.
 
 ### Fixed
 
-- Full reindex on a big local source kept the dialog spinning and then showed "Could not start the full reindex" after a minute, even though the reindex was still running. (#348)
-  Reindexing now carries on in the background, and if it fails, the Status page says why on that source until the next reindex works. Scheduled scans and the automatic index rebuild report failures there too.
+- Full reindex on a big local source kept the dialog spinning and then showed "Could not start the full reindex" after a minute, even though the reindex was still running. (#348) Reindexing now carries on in the background, and if it fails, the Status page says why on that source until the next reindex works. Scheduled scans and the automatic index rebuild report failures there too.
 - Files only count as indexed once Meilisearch confirms it took them. Before, a batch the engine rejected still showed as indexed, and the next scan skipped those files.
+- One unreadable file on an agent source could stop the agent. It now shows up as a failed file and the agent keeps running. A text file too large to index is listed as failed too, with a clear message.
+- Files that failed on their first scan of an agent source didn't show up in the Status page's failed list.
 - Deleting a source while it's being indexed is refused with a message to try again when it's done. Before, the delete could race the reindex and leave some of the source's files in search.
 - `onesearch status <source>` shows when a reindex is running and why the last one failed.
 - A Meilisearch master key shorter than 16 characters now stops OneSearch at startup with a clear message, instead of Meilisearch failing to start.
