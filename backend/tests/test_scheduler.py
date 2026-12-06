@@ -700,3 +700,71 @@ class TestScheduledJobAfterDelete:
             svc._run_indexing_job("sched-src")
 
         dispatcher_cls.return_value.dispatch.assert_awaited_once()
+
+
+class TestScheduledLocalScanWriterLock:
+    """Another session has to be able to commit while a scheduled local scan waits on Meilisearch"""
+
+    def test_unrelated_write_commits_while_scheduled_scan_waits_on_a_task(self, tmp_path):
+        import json
+        from pathlib import Path
+        from unittest.mock import AsyncMock
+
+        from sqlalchemy import create_engine
+        from sqlalchemy.exc import OperationalError
+        from sqlalchemy.orm import sessionmaker
+
+        from app.config import settings
+        from app.models import AppSetting, Base, IndexedFile, Source
+
+        root = tmp_path / "docs"
+        root.mkdir()
+        files = [str(root / "a.txt"), str(root / "b.txt")]
+        for f in files:
+            Path(f).write_text(f"text of {f}")
+
+        engine = create_engine(f"sqlite:///{tmp_path / 'sched-lock.db'}", connect_args={"timeout": 0.5})
+        Base.metadata.create_all(engine)
+        sessions = sessionmaker(bind=engine)
+        with sessions() as db:
+            db.add(Source(
+                id="lock_sched", name="Lock", root_path=str(root),
+                include_patterns=json.dumps(["**/*.txt"]), exclude_patterns=json.dumps([]),
+            ))
+            db.commit()
+
+        other_writes = []
+
+        async def wait_while_other_session_writes(task_uid, timeout_ms=30000):
+            # the scan has recorded both files and is waiting on the engine
+            with sessions() as other:
+                try:
+                    other.add(AppSetting(key=f"unrelated-{len(other_writes)}", value="written during scan"))
+                    other.commit()
+                    other_writes.append("ok")
+                except OperationalError as e:
+                    other.rollback()
+                    other_writes.append(str(e))
+
+        meili = Mock()
+        meili.index_documents = AsyncMock(side_effect=lambda docs: {"task_uid": len(docs)})
+        meili.wait_for_index_task = AsyncMock(side_effect=wait_while_other_session_writes)
+        meili.delete_documents_confirmed = AsyncMock(return_value={})
+
+        svc = SchedulerService(engine)
+        svc.scheduler = Mock()
+        svc.scheduler.get_job.return_value = None
+
+        scanner = Mock()
+        scanner.scan.return_value = files
+        with patch.object(settings, "meilisearch_batch_size", 1), \
+                patch("app.services.scheduler.meili_service", meili), \
+                patch("app.services.indexer.FileScanner", return_value=scanner):
+            svc._run_indexing_job("lock_sched")
+
+        assert other_writes and all(w == "ok" for w in other_writes)
+        with sessions() as db:
+            rows = db.query(IndexedFile).filter_by(source_id="lock_sched").all()
+            assert sorted(r.path for r in rows) == sorted(files)
+            assert {r.status for r in rows} == {"success"}
+        engine.dispose()

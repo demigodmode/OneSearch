@@ -44,7 +44,7 @@ from ..services.agent_auth import effective_agent_status
 from ..services.agent_jobs import AgentJobService, JobConflict
 from ..services.app_settings import AppSettingsService
 from ..services.audit import AuditAction, AuditTarget, record_event
-from ..services.indexer import IndexingService
+from ..services.indexer import DELETE_BATCH_SIZE, IndexingService, document_id_for_path
 from ..services.local_browse import LocalBrowseError, list_local_directories
 from ..services.reindex_errors import clear_reindex_error, record_reindex_error
 from ..services.scan_dispatcher import (
@@ -1276,23 +1276,27 @@ async def clear_stale_failed_files(
         still_failed = 0
         skipped = 0
 
+        missing, present = [], []
         for indexed_file in failed_files:
-            if not Path(indexed_file.path).exists() or indexed_file.path not in current_files:
-                path_hash = hashlib.sha256(indexed_file.path.encode()).hexdigest()[:12]
-                doc_id = f"{source_id}--{path_hash}"
-                # Keep the row unless the delete is confirmed, so a failed delete is retried next time
-                try:
-                    await meili_service.delete_document_confirmed(doc_id)
-                except Exception as e:
-                    logger.warning(
-                        f"Meilisearch delete failed for stale failed file {indexed_file.path}: {e}"
-                    )
-                    still_failed += 1
-                    continue
-                db.delete(indexed_file)
-                cleared += 1
-                continue
+            gone = not Path(indexed_file.path).exists() or indexed_file.path not in current_files
+            (missing if gone else present).append(indexed_file)
 
+        # Batched, so a slow engine costs one wait per batch, not one per file while the lock is held
+        for start in range(0, len(missing), DELETE_BATCH_SIZE):
+            batch = missing[start : start + DELETE_BATCH_SIZE]
+            doc_ids = [document_id_for_path(source_id, f.path) for f in batch]
+            # Rows stay unless the delete is confirmed, so a failed delete is retried next time
+            try:
+                await meili_service.delete_documents_confirmed(doc_ids)
+            except Exception as e:
+                logger.warning(f"Meilisearch delete failed for {len(batch)} stale failed files: {e}")
+                still_failed += len(batch)
+                continue
+            for indexed_file in batch:
+                db.delete(indexed_file)
+            cleared += len(batch)
+
+        for indexed_file in present:
             result = await indexing_service.retry_failed_file(source, indexed_file.path)
             if result == "success":
                 reindexed += 1

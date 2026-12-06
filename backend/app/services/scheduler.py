@@ -461,21 +461,28 @@ class SchedulerService:
             if source is None or (getattr(source, "location_type", "local") != "agent") != is_local:
                 logger.info(f"Scheduled index for '{source_id}' skipped, source was removed or moved")
                 return
+            # Local scans get their own session with autoflush off. With autoflush on, each lookup
+            # during the scan flushes pending inserts and holds SQLite's writer lock until the run ends.
+            dispatch_db = db
+            if is_local:
+                dispatch_db = sessionmaker(autocommit=False, autoflush=False, bind=self.engine)()
             loop = asyncio.new_event_loop()
             try:
                 result = loop.run_until_complete(
-                    ScanDispatcher(db, meili_service).dispatch(source_id, "schedule")
+                    ScanDispatcher(dispatch_db, meili_service).dispatch(source_id, "schedule")
                 )
             except (RemoteAgentsDisabledError, AgentUnavailableError):
                 logger.info("Scheduled remote dispatch unavailable for source '%s'", source_id)
                 return
             except Exception as error:
                 if lock is not None:
-                    db.rollback()
+                    dispatch_db.rollback()
                     record_reindex_error(db, source_id, error)
                 raise
             finally:
                 loop.close()
+                if dispatch_db is not db:
+                    dispatch_db.close()
             job = self.scheduler.get_job(f"index-{source_id}")
             if job and job.next_run_time:
                 source.next_scan_at = job.next_run_time.replace(tzinfo=None)
