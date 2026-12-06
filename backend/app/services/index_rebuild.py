@@ -17,6 +17,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
+from meilisearch.errors import MeilisearchApiError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -25,8 +26,8 @@ from ..models import Agent, AgentJob, AppSetting, IndexedFile, Source
 from .agent_auth import effective_agent_status
 from .agent_jobs import AgentJobService
 from .app_settings import AppSettingsService
-from .scan_dispatcher import AgentUnavailableError, RemoteAgentsDisabledError, ScanDispatcher
 from .reindex_errors import clear_reindex_error, record_reindex_error
+from .scan_dispatcher import AgentUnavailableError, RemoteAgentsDisabledError, ScanDispatcher
 from .scheduler import get_source_lock
 
 logger = logging.getLogger(__name__)
@@ -95,6 +96,11 @@ def _upgrade_state(search_service) -> tuple[str, Any]:
     """
     try:
         tasks = search_service.client.get_tasks({"types": ["upgradeDatabase"], "limit": 20})
+    except MeilisearchApiError as error:
+        # v1.12 has no upgradeDatabase task kind and rejects the filter, so it has no upgrade to wait on
+        if error.code == "invalid_task_types":
+            return "clear", None
+        return "unknown", None
     except Exception:
         return "unknown", None
     results = tasks.get("results") if isinstance(tasks, dict) else getattr(tasks, "results", None)
