@@ -1075,6 +1075,47 @@ class TestCleanFailedFilesEndpoint:
         assert failed.status == "failed"
         assert failed.error_message == "still broken"
 
+    def test_clean_failed_files_refuses_agent_source_and_keeps_rows(self, client, db_session, tmp_path, monkeypatch):
+        agent_root = tmp_path / "team"
+        agent_root.mkdir()
+        (agent_root / "notes.txt").write_text("still here on the agent")
+        source = Source(
+            id="remote-source",
+            name="Remote source",
+            root_path=str(agent_root),
+            location_type="agent",
+            agent_id="remote-agent",
+            processing_mode="on_server",
+        )
+        db_session.add(source)
+        failed = IndexedFile(
+            source_id=source.id,
+            path="notes.txt",
+            size_bytes=100,
+            modified_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            status="failed",
+            error_message="old error",
+        )
+        db_session.add(failed)
+        db_session.commit()
+        failed_id = failed.id
+
+        delete_document = AsyncMock(return_value={})
+        index_documents = AsyncMock(return_value={})
+        monkeypatch.setattr("app.api.sources.meili_service.delete_documents_confirmed", delete_document)
+        monkeypatch.setattr("app.api.sources.meili_service.index_documents", index_documents)
+
+        response = client.post(f"/api/sources/{source.id}/clear-stale")
+
+        assert response.status_code == 409
+        assert "full reindex" in response.json()["detail"]
+        kept = db_session.get(IndexedFile, failed_id)
+        assert kept is not None
+        assert kept.status == "failed"
+        assert (agent_root / "notes.txt").exists()
+        delete_document.assert_not_awaited()
+        index_documents.assert_not_awaited()
+
 
 class TestSearchEndpoint:
     """Tests for /api/search endpoint"""

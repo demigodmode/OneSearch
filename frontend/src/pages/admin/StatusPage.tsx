@@ -38,7 +38,7 @@ function getSourceHealthStatus(source: SourceStatus): 'healthy' | 'warning' | 'e
 }
 
 // Failed files list component
-function FailedFilesList({ files, sourceId }: { files: FailedFile[], sourceId: string }) {
+function FailedFilesList({ files, sourceId, onAgent }: { files: FailedFile[], sourceId: string, onAgent: boolean }) {
   const [clearing, setClearing] = useState(false)
   const queryClient = useQueryClient()
 
@@ -63,13 +63,17 @@ function FailedFilesList({ files, sourceId }: { files: FailedFile[], sourceId: s
         <p className="text-xs text-muted-foreground uppercase tracking-wider">
           Failed Files ({files.length})
         </p>
-        <button
-          onClick={handleClear}
-          disabled={clearing}
-          className="text-xs px-2 py-1 rounded bg-secondary/50 hover:bg-secondary disabled:opacity-50 transition-colors"
-        >
-          {clearing ? <><Loader2 className="inline h-3 w-3 mr-1 animate-spin" />Cleaning…</> : 'Clean'}
-        </button>
+        {onAgent ? (
+          <p className="text-xs text-muted-foreground">Run a full reindex to clean these up</p>
+        ) : (
+          <button
+            onClick={handleClear}
+            disabled={clearing}
+            className="text-xs px-2 py-1 rounded bg-secondary/50 hover:bg-secondary disabled:opacity-50 transition-colors"
+          >
+            {clearing ? <><Loader2 className="inline h-3 w-3 mr-1 animate-spin" />Cleaning…</> : 'Clean'}
+          </button>
+        )}
       </div>
       <div className="space-y-2 max-h-48 overflow-y-auto scrollbar-thin">
         {files.map((file, index) => (
@@ -193,7 +197,7 @@ function SourceStatusCard({ source, index }: { source: SourceStatus; index: numb
         >
           <div className="overflow-hidden">
             <div className="px-4 pb-4">
-              <FailedFilesList files={source.failed_files} sourceId={source.source_id} />
+              <FailedFilesList files={source.failed_files} sourceId={source.source_id} onAgent={source.location_type === 'agent'} />
             </div>
           </div>
         </div>

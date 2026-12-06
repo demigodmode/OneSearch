@@ -38,6 +38,7 @@ def _with_run_state(source, source_status: dict, errors: dict) -> dict:
         getattr(source, "location_type", "local") != "agent" and source_lock_held(source.id)
     )
     source_status["last_reindex_error"] = errors.get(source.id)
+    source_status["location_type"] = getattr(source, "location_type", None) or "local"
     return source_status
 
 
