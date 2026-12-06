@@ -40,7 +40,10 @@ def mock_search_service():
     """Create mock search service"""
     service = Mock()
     service.index_documents = AsyncMock(return_value={"task_uid": "test123"})
+    service.index_documents_confirmed = AsyncMock(return_value={"task_uid": "test123"})
     service.delete_document = AsyncMock(return_value={"task_uid": "test456"})
+    service.delete_documents_confirmed = AsyncMock(return_value={"task_uid": "test789"})
+    service.delete_documents_by_filter_confirmed = AsyncMock(return_value={"status": "succeeded"})
     return service
 
 
@@ -481,7 +484,7 @@ class TestIndexingService:
         with pytest.raises(FileNotFoundError):
             await service.index_source("missing_source", full=True)
 
-        mock_search_service.delete_documents_by_filter.assert_not_called()
+        mock_search_service.delete_documents_by_filter_confirmed.assert_not_awaited()
         remaining = db_session.query(IndexedFile).filter_by(source_id="missing_source").count()
         assert remaining == 1
 
@@ -564,7 +567,7 @@ class TestIndexingService:
         assert stats.total_scanned == 1
         assert stats.successful == 1
         assert stats.skipped == 0
-        indexed_batch = mock_search_service.index_documents.call_args.args[0]
+        indexed_batch = mock_search_service.index_documents_confirmed.call_args.args[0]
         assert indexed_batch[0].type == "file"
         assert indexed_batch[0].metadata["metadata_only"] is True
         indexed_file = db_session.query(IndexedFile).filter_by(
@@ -605,7 +608,7 @@ class TestIndexingService:
         assert stats.total_scanned == 1
         assert stats.successful == 0
         assert stats.skipped == 1
-        mock_search_service.index_documents.assert_not_called()
+        mock_search_service.index_documents_confirmed.assert_not_awaited()
         indexed_file = db_session.query(IndexedFile).filter_by(
             source_id="skip_source",
             path=str(unsupported_file),
@@ -653,7 +656,7 @@ class TestIndexingService:
         assert stats.failed == 0
 
         # Verify documents were indexed
-        assert mock_search_service.index_documents.called
+        assert mock_search_service.index_documents_confirmed.called
 
         # Verify database records
         indexed_files = db_session.query(IndexedFile).filter_by(
@@ -807,7 +810,65 @@ class TestOneBadDocument:
 
             assert stats.successful == 1
             assert stats.failed == 1
-            indexed = [d for call in mock_search_service.index_documents.await_args_list for d in call.args[0]]
+            indexed = [d for call in mock_search_service.index_documents_confirmed.await_args_list for d in call.args[0]]
             assert [d.path for d in indexed] == [str(good)]
             statuses = {f.path: f.status for f in db_session.query(IndexedFile).filter_by(source_id="mixed_src")}
             assert statuses == {str(good): "success", str(bad): "failed"}
+
+
+class TestConfirmedBatches:
+    """Meilisearch accepts a task before it runs it, so a run only counts what the engine finished"""
+
+    @pytest.mark.asyncio
+    async def test_full_reindex_stops_when_the_reset_is_rejected(
+        self, db_session, mock_search_service, test_directory
+    ):
+        mock_search_service.delete_documents_by_filter_confirmed.side_effect = RuntimeError(
+            "Meilisearch delete task did not succeed: failed"
+        )
+        db_session.add(Source(
+            id="reset_src", name="Reset", root_path=str(test_directory),
+            include_patterns=json.dumps(["**/*.txt"]), exclude_patterns=json.dumps([]),
+        ))
+        db_session.add(IndexedFile(
+            source_id="reset_src", path=str(test_directory / "file1.txt"), size_bytes=1,
+            modified_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            indexed_at=datetime.now(timezone.utc).replace(tzinfo=None), status="success",
+        ))
+        db_session.commit()
+
+        with pytest.raises(RuntimeError, match="did not succeed"):
+            await IndexingService(db_session, mock_search_service).index_source("reset_src", full=True)
+
+        mock_search_service.index_documents_confirmed.assert_not_awaited()
+        assert db_session.query(IndexedFile).filter_by(source_id="reset_src").count() == 1
+
+    @pytest.mark.asyncio
+    @patch('app.services.indexer.FileScanner')
+    async def test_batch_the_engine_fails_later_marks_its_files_failed(
+        self, mock_scanner_class, db_session, mock_search_service, test_directory
+    ):
+        mock_search_service.index_documents_confirmed.side_effect = RuntimeError(
+            "Meilisearch indexing task failed: document is too big"
+        )
+        mock_scanner = Mock()
+        mock_scanner.scan.return_value = [
+            str(test_directory / "file1.txt"),
+            str(test_directory / "file2.txt"),
+        ]
+        mock_scanner_class.return_value = mock_scanner
+        db_session.add(Source(
+            id="batch_src", name="Batch", root_path=str(test_directory),
+            include_patterns=json.dumps(["**/*.txt"]), exclude_patterns=json.dumps([]),
+        ))
+        db_session.commit()
+
+        stats = await IndexingService(db_session, mock_search_service).index_source("batch_src")
+
+        assert stats.successful == 0
+        assert stats.failed == 2
+        records = db_session.query(IndexedFile).filter_by(source_id="batch_src").all()
+        assert {r.status for r in records} == {"failed"}
+        assert all("document is too big" in r.error_message for r in records)
+        removed = mock_search_service.delete_documents_confirmed.await_args.args[0]
+        assert len(removed) == 2 and all(doc_id.startswith("batch_src--") for doc_id in removed)
