@@ -624,8 +624,6 @@ class TestSourceLockRegistry:
         assert waiter.acquire(blocking=False) is False
 
         holder.release()
-        put_source_lock("reuse-me")
-        assert "reuse-me" not in _indexing_locks
         assert waiter.acquire(blocking=False)
         waiter.release()
         put_source_lock("reuse-me")

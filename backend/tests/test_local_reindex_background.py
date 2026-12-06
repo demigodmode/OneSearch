@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.api import sources
 from app.models import AuditEvent, Source
-from app.services.scheduler import get_source_lock
+from app.services.scheduler import get_source_lock, source_lock_held
 
 
 class FakeStats:
@@ -65,7 +65,7 @@ def local_source(db_session: Session, source_dir: str) -> Source:
 
 def wait_until_unlocked(source_id: str, timeout: float = 5.0) -> None:
     deadline = time.monotonic() + timeout
-    while get_source_lock(source_id).locked():
+    while source_lock_held(source_id):
         if time.monotonic() > deadline:
             pytest.fail("background reindex did not release the source lock")
         time.sleep(0.01)
@@ -80,7 +80,7 @@ def test_reindex_returns_202_before_the_work_finishes(client, local_source, disp
     assert body["message"] == "Reindex started for source 'docs'"
     assert body["full"] is False
     # the dispatch is still parked on the event, so the work was not done in the request
-    assert get_source_lock("docs").locked()
+    assert source_lock_held("docs")
 
     dispatcher.release.set()
     wait_until_unlocked("docs")
