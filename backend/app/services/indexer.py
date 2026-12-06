@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -23,13 +24,22 @@ from ..schemas import Document
 from .app_settings import AppSettingsService
 from .extractor_config import choose_extractor
 from .scanner import FileScanner
-from .search import INDEX_TASK_WAIT_MS, SearchService
+from .search import INDEX_TASK_WAIT_MS, IndexTaskFailedError, SearchService
 
 logger = logging.getLogger(__name__)
 
 # Batches submitted but not yet confirmed. Lets Meilisearch batch the adds instead of
 # waiting on each one, and keeps memory bounded to this many batches.
 INDEX_WINDOW = 20
+
+
+@dataclass
+class _PendingBatch:
+    """A submitted batch waiting for its task. Holds ids and paths only, never the document bodies."""
+
+    task_uid: Any
+    doc_ids: list[str]
+    paths: list[str]
 
 
 def document_id_for_path(source_id: str, file_path: str) -> str:
@@ -104,8 +114,8 @@ class IndexingService:
         Raises:
             ValueError: If source not found
         """
-        # Get source from database
-        source = self.db.get(Source, source_id)
+        # Get source from database. populate_existing: this session may have cached it before a delete.
+        source = self.db.get(Source, source_id, populate_existing=True)
         if not source:
             raise ValueError(f"Source not found: {source_id}")
 
@@ -128,16 +138,18 @@ class IndexingService:
 
         # Full reindex: clear existing documents to handle migration or fix corruption
         if full:
-            # Not caught: if the reset fails, the run must fail too, or the old records get reused
-            escaped_id = json.dumps(source_id)
-            await self.search_service.delete_documents_by_filter_confirmed(
-                f"source_id = {escaped_id}", timeout_ms=INDEX_TASK_WAIT_MS
-            )
-            # Also clear indexed_files records so all files are treated as new
+            # Metadata goes first and is committed. If the engine's delete times out and
+            # lands later, the rows must not still say these files are indexed. The next
+            # scan then treats everything as new.
             from sqlalchemy import delete
 
             self.db.execute(delete(IndexedFile).where(IndexedFile.source_id == source_id))
             self.db.commit()
+            # Not caught: if the reset fails, the run must fail too
+            escaped_id = json.dumps(source_id)
+            await self.search_service.delete_documents_by_filter_confirmed(
+                f"source_id = {escaped_id}", timeout_ms=INDEX_TASK_WAIT_MS
+            )
             logger.info(f"Full reindex: cleared existing documents for source '{source_id}'")
 
         try:
@@ -173,7 +185,7 @@ class IndexingService:
 
             # Process current files
             documents_to_index = []
-            pending_batches: list[tuple[str, list[Document]]] = []
+            pending_batches: list[_PendingBatch] = []
             files_processed = 0
 
             for file_path in list(current_files):
@@ -306,7 +318,7 @@ class IndexingService:
         self,
         source_id: str,
         documents: list[Document],
-        pending: list[tuple[str, list[Document]]],
+        pending: list[_PendingBatch],
         stats: IndexingStats,
     ) -> None:
         """Queue a batch in Meilisearch without waiting, and settle the oldest one once the window is full.
@@ -314,41 +326,69 @@ class IndexingService:
         The files were already marked success when they were extracted, so a batch the
         engine rejects is turned back into failures when it is settled.
         """
+        batch = _PendingBatch(
+            task_uid=None,
+            doc_ids=[d.id for d in documents],
+            paths=[d.path for d in documents],
+        )
         try:
             task = await self.search_service.index_documents(documents)
-            task_uid = task.get("task_uid") or task.get("taskUid")
-            if task_uid is None:
+            batch.task_uid = task.get("task_uid") or task.get("taskUid")
+            if batch.task_uid is None:
                 raise RuntimeError("no task id returned from Meilisearch")
         except Exception as e:
-            await self._fail_batch(source_id, documents, stats, e)
+            # No task to wait on, so the engine's answer is unknown. Same handling as a lost reply.
+            self._unconfirm_batch(source_id, batch, stats, e)
             return
-        pending.append((task_uid, documents))
+        pending.append(batch)
         while len(pending) > INDEX_WINDOW:
             await self._settle_oldest_batch(source_id, pending, stats)
 
     async def _settle_oldest_batch(
-        self, source_id: str, pending: list[tuple[str, list[Document]]], stats: IndexingStats
+        self, source_id: str, pending: list[_PendingBatch], stats: IndexingStats
     ) -> None:
-        task_uid, documents = pending.pop(0)
+        batch = pending.pop(0)
         try:
-            await self.search_service.wait_for_index_task(task_uid, timeout_ms=INDEX_TASK_WAIT_MS)
+            await self.search_service.wait_for_index_task(batch.task_uid, timeout_ms=INDEX_TASK_WAIT_MS)
+        except IndexTaskFailedError as e:
+            await self._fail_batch(source_id, batch, stats, e)
         except Exception as e:
-            await self._fail_batch(source_id, documents, stats, e)
+            self._unconfirm_batch(source_id, batch, stats, e)
 
     async def _fail_batch(
-        self, source_id: str, documents: list[Document], stats: IndexingStats, error: Exception
+        self, source_id: str, batch: _PendingBatch, stats: IndexingStats, error: Exception
     ) -> None:
-        logger.warning(f"Meilisearch rejected a batch of {len(documents)} documents: {error}")
-        for document in documents:
-            stats.successful -= 1
-            stats.failed += 1
-            stats.errors.append({"file": document.path, "error": str(error)})
-            self._update_indexed_file(source_id, document.path, status="failed", error=str(error))
+        """Meilisearch says the batch was not applied: mark its files failed and drop older copies."""
+        logger.warning(f"Meilisearch rejected a batch of {len(batch.paths)} documents: {error}")
+        self._mark_batch(source_id, batch, stats, "failed", str(error))
         try:
             # the engine may still hold older copies of these documents, so drop them
-            await self.search_service.delete_documents_confirmed([d.id for d in documents])
+            await self.search_service.delete_documents_confirmed(batch.doc_ids)
         except Exception as delete_error:
             logger.warning(f"Could not remove stale entries for a rejected batch: {delete_error}")
+
+    def _unconfirm_batch(
+        self, source_id: str, batch: _PendingBatch, stats: IndexingStats, error: Exception
+    ) -> None:
+        """The wait timed out or the connection dropped, so we don't know if the batch landed.
+
+        Don't delete anything here: a delete queued now can run after an add that succeeds later,
+        and that would remove files we indexed. The files are marked unconfirmed, and the next scan
+        sends them again. Re-adding the same document ids is harmless.
+        """
+        logger.warning(f"Could not confirm a batch of {len(batch.paths)} documents: {error}")
+        self._mark_batch(
+            source_id, batch, stats, "unconfirmed", f"batch outcome not confirmed: {error}"
+        )
+
+    def _mark_batch(
+        self, source_id: str, batch: _PendingBatch, stats: IndexingStats, status: str, error: str
+    ) -> None:
+        for path in batch.paths:
+            stats.successful -= 1
+            stats.failed += 1
+            stats.errors.append({"file": path, "error": error})
+            self._update_indexed_file(source_id, path, status=status, error=error)
 
     def _get_indexed_files_map(self, source_id: str) -> dict[str, IndexedFile]:
         """
@@ -400,6 +440,10 @@ class IndexingService:
         except (OSError, OverflowError):
             # Handle edge cases like dates before 1970 on Windows
             indexed_mtime = 0
+
+        # Outcome unknown last time: send the file again whatever its size and mtime
+        if indexed_file.status == "unconfirmed":
+            return True, "unconfirmed"
 
         if indexed_file.size_bytes != size or indexed_mtime != mtime:
             return True, "modified"
@@ -530,7 +574,9 @@ class IndexingService:
             status = "failed"
             error = error or f"File access error: {str(e)}"
 
-        # Check if record exists
+        # Batch outcomes are written while the file's insert may still be pending. Flush first,
+        # or this lookup misses it and adds a second row (sessions here run with autoflush off).
+        self.db.flush()
         stmt = select(IndexedFile).where(
             IndexedFile.source_id == source_id, IndexedFile.path == file_path
         )
@@ -613,7 +659,9 @@ class IndexingService:
         stats_stmt = select(
             func.count().label("total"),
             func.sum(case((IndexedFile.status == "success", 1), else_=0)).label("successful"),
-            func.sum(case((IndexedFile.status == "failed", 1), else_=0)).label("failed"),
+            func.sum(
+                case((IndexedFile.status.in_(("failed", "unconfirmed")), 1), else_=0)
+            ).label("failed"),
             func.sum(case((IndexedFile.status == "skipped", 1), else_=0)).label("skipped"),
             func.max(IndexedFile.indexed_at).label("last_indexed"),
         ).where(IndexedFile.source_id == source_id)
@@ -630,7 +678,7 @@ class IndexingService:
             select(IndexedFile.path, IndexedFile.error_message)
             .where(
                 IndexedFile.source_id == source_id,
-                IndexedFile.status == "failed",
+                IndexedFile.status.in_(("failed", "unconfirmed")),
             )
             .limit(50)
         )

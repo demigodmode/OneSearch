@@ -20,6 +20,7 @@ from app.services.scheduler import (
     calculate_next_run_time,
     calculate_next_run_time_for_schedule,
     get_source_lock,
+    put_source_lock,
     resolve_cron,
     resolve_effective_schedule,
     validate_interval,
@@ -593,3 +594,111 @@ class TestCronWeekdays:
                     days.add(moment.strftime("%a"))
                 fired.append(days)
             assert fired[1] == fired[0], expr
+
+
+class TestSourceLockRegistry:
+    def test_entries_are_dropped_once_nobody_uses_them(self):
+        for i in range(300):
+            source_id = f"churn-{i}"
+            lock = get_source_lock(source_id)
+            assert lock.acquire(blocking=False)
+            lock.release()
+            put_source_lock(source_id)
+
+        assert not [key for key in _indexing_locks if key.startswith("churn-")]
+
+    def test_reused_id_gets_a_fresh_working_lock(self):
+        first = get_source_lock("reuse-me")
+        first.acquire()
+        first.release()
+        put_source_lock("reuse-me")
+
+        holder = get_source_lock("reuse-me")
+        waiter = get_source_lock("reuse-me")
+        assert holder is waiter
+        assert holder.acquire(blocking=False)
+
+        # the holder gives up its reference while the waiter still has one: the entry must stay
+        put_source_lock("reuse-me")
+        assert _indexing_locks.get("reuse-me") is waiter
+        assert waiter.acquire(blocking=False) is False
+
+        holder.release()
+        put_source_lock("reuse-me")
+        assert "reuse-me" not in _indexing_locks
+        assert waiter.acquire(blocking=False)
+        waiter.release()
+        put_source_lock("reuse-me")
+        assert "reuse-me" not in _indexing_locks
+
+
+class TestScheduledJobAfterDelete:
+    """A scheduled run that read the source before a delete must not dispatch for it"""
+
+    @pytest.fixture
+    def file_db(self, tmp_path):
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        from app.models import Base, Source
+
+        engine = create_engine(f"sqlite:///{tmp_path / 'sched.db'}")
+        Base.metadata.create_all(engine)
+        sessions = sessionmaker(bind=engine)
+        with sessions() as db:
+            db.add(Source(
+                id="sched-src", name="Sched", root_path=str(tmp_path),
+                include_patterns='["**/*.txt"]', exclude_patterns="[]",
+            ))
+            db.commit()
+        return engine, sessions
+
+    @staticmethod
+    def _dispatch_mock():
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        dispatcher_cls = Mock()
+        dispatcher_cls.return_value.dispatch = AsyncMock(
+            return_value=SimpleNamespace(successful=0, failed=0)
+        )
+        return dispatcher_cls
+
+    def test_delete_that_commits_before_the_lock_is_obtained_stops_the_run(self, file_db):
+        from app.models import Source
+
+        engine, sessions = file_db
+        svc = SchedulerService(engine)
+        svc.scheduler = Mock()
+        svc.scheduler.get_job.return_value = None
+        dispatcher_cls = self._dispatch_mock()
+
+        class DeleteWhileWaiting:
+            """Lock taken after a delete commits: the scheduler already read the source"""
+
+            def acquire(self, blocking=True):
+                with sessions() as other:
+                    other.delete(other.get(Source, "sched-src"))
+                    other.commit()
+                return True
+
+            def release(self):
+                pass
+
+        with patch("app.services.scheduler.get_source_lock", return_value=DeleteWhileWaiting()), \
+                patch("app.services.scheduler.ScanDispatcher", dispatcher_cls):
+            svc._run_indexing_job("sched-src")
+
+        dispatcher_cls.return_value.dispatch.assert_not_called()
+
+    def test_source_still_present_is_dispatched(self, file_db):
+        engine, _ = file_db
+        svc = SchedulerService(engine)
+        svc.scheduler = Mock()
+        svc.scheduler.get_job.return_value = None
+        dispatcher_cls = self._dispatch_mock()
+
+        with patch("app.services.scheduler.ScanDispatcher", dispatcher_cls):
+            svc._run_indexing_job("sched-src")
+
+        dispatcher_cls.return_value.dispatch.assert_awaited_once()

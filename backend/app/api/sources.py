@@ -56,6 +56,7 @@ from ..services.scanner import FileScanner
 from ..services.scheduler import (
     calculate_next_run_time_for_schedule,
     get_source_lock,
+    put_source_lock,
     resolve_effective_schedule,
     validate_interval,
     validate_schedule,
@@ -1071,6 +1072,7 @@ async def delete_source(
     # Held until the row is gone, so a reindex can't start in between.
     lock = get_source_lock(source_id)
     if not lock.acquire(blocking=False):
+        put_source_lock(source_id)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Indexing in progress for source '{source_id}'. Try again when it finishes.",
@@ -1093,6 +1095,7 @@ async def delete_source(
         ) from error
     finally:
         lock.release()
+        put_source_lock(source_id)
 
     # source ids can be reused, so don't leave an old failure behind for the next one
     clear_reindex_error(db, source_id)
@@ -1130,6 +1133,7 @@ def _run_local_reindex(engine, source_id: str, full: bool, lock: threading.Lock)
     finally:
         db.close()
         lock.release()
+        put_source_lock(source_id)
 
 
 @router.post("/{source_id}/reindex")
@@ -1185,6 +1189,7 @@ async def reindex_source(
     # Acquire lock (non-blocking) to prevent concurrent indexing
     lock = get_source_lock(source_id)
     if not lock.acquire(blocking=False):
+        put_source_lock(source_id)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Indexing already in progress for source '{source_id}'",
@@ -1203,6 +1208,7 @@ async def reindex_source(
         thread.start()
     except BaseException:
         lock.release()
+        put_source_lock(source_id)
         raise
 
     logger.info(f"Started reindex for source: {source_id} (full={full})")
@@ -1236,6 +1242,7 @@ async def clear_stale_failed_files(
 
     lock = get_source_lock(source_id)
     if not lock.acquire(blocking=False):
+        put_source_lock(source_id)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Indexing already in progress for source '{source_id}'",
@@ -1245,7 +1252,8 @@ async def clear_stale_failed_files(
         failed_files = (
             db.execute(
                 select(IndexedFile).where(
-                    IndexedFile.source_id == source_id, IndexedFile.status == "failed"
+                    IndexedFile.source_id == source_id,
+                    IndexedFile.status.in_(("failed", "unconfirmed")),
                 )
             )
             .scalars()
@@ -1303,3 +1311,4 @@ async def clear_stale_failed_files(
         }
     finally:
         lock.release()
+        put_source_lock(source_id)

@@ -383,6 +383,27 @@ class TestSourceEndpoints:
         result = db_session.execute(stmt).scalar_one_or_none()
         assert result is None
 
+    def test_deleted_sources_leave_no_lock_behind(self, client, sample_source, db_session, meili_spy):
+        """Deleting and re-adding many sources must not grow the lock registry, and a reused id works"""
+        from app.services.scheduler import _indexing_locks, get_source_lock, put_source_lock
+
+        source_id = sample_source.id
+        for _ in range(5):
+            response = client.delete(f"/api/sources/{source_id}")
+            assert response.status_code == 204
+            assert source_id not in _indexing_locks
+            db_session.add(Source(
+                id=source_id, name="Again", root_path=sample_source.root_path,
+                include_patterns=json.dumps(["**/*"]), exclude_patterns=json.dumps([]),
+            ))
+            db_session.commit()
+
+        lock = get_source_lock(source_id)
+        assert lock.acquire(blocking=False)
+        lock.release()
+        put_source_lock(source_id)
+        assert source_id not in _indexing_locks
+
     def test_delete_source_not_found(self, client):
         """Test deleting non-existent source returns 404"""
         response = client.delete("/api/sources/nonexistent")

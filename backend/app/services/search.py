@@ -38,6 +38,11 @@ REQUEST_TIMEOUT_SECONDS = 30
 INDEX_TASK_WAIT_MS = 5 * 60 * 1000
 
 
+class IndexTaskFailedError(RuntimeError):
+    """Meilisearch finished the task and did not apply it. Anything a timeout or
+    transport error leaves unknown is a plain exception, not this one."""
+
+
 def _engine_error(result: Any) -> str:
     """The message Meilisearch put on a failed task, so the Status page can say why."""
     error = result.get("error") if isinstance(result, dict) else getattr(result, "error", None)
@@ -223,7 +228,7 @@ class MeilisearchService:
             result.get("status") if isinstance(result, dict) else getattr(result, "status", None)
         )
         if status != "succeeded":
-            raise RuntimeError(f"Meilisearch indexing task failed: {_engine_error(result)}")
+            raise IndexTaskFailedError(f"Meilisearch indexing task failed: {_engine_error(result)}")
 
     async def delete_document(self, document_id: str) -> dict[str, Any]:
         """
