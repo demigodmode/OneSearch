@@ -20,6 +20,7 @@ from app.services.scheduler import (
     calculate_next_run_time,
     calculate_next_run_time_for_schedule,
     get_source_lock,
+    put_source_lock,
     resolve_cron,
     resolve_effective_schedule,
     validate_interval,
@@ -358,6 +359,22 @@ class TestSchedulerService:
         mock_sched.remove_job.assert_called_once_with("index-rm-src")
         assert "rm-src" not in _indexing_locks
 
+    def test_remove_source_keeps_a_lock_that_is_still_held(self, svc):
+        mock_sched = Mock()
+        mock_sched.running = True
+        svc.scheduler = mock_sched
+        lock = threading.Lock()
+        with _locks_lock:
+            _indexing_locks["busy-src"] = lock
+        lock.acquire()
+        try:
+            svc.remove_source("busy-src")
+        finally:
+            lock.release()
+
+        # a fresh lock here would let a reindex start while the delete is still purging
+        assert _indexing_locks["busy-src"] is lock
+
     def test_remove_source_scheduler_not_running(self, svc):
         svc.scheduler = None
 
@@ -577,3 +594,177 @@ class TestCronWeekdays:
                     days.add(moment.strftime("%a"))
                 fired.append(days)
             assert fired[1] == fired[0], expr
+
+
+class TestSourceLockRegistry:
+    def test_entries_are_dropped_once_nobody_uses_them(self):
+        for i in range(300):
+            source_id = f"churn-{i}"
+            lock = get_source_lock(source_id)
+            assert lock.acquire(blocking=False)
+            lock.release()
+            put_source_lock(source_id)
+
+        assert not [key for key in _indexing_locks if key.startswith("churn-")]
+
+    def test_reused_id_gets_a_fresh_working_lock(self):
+        first = get_source_lock("reuse-me")
+        first.acquire()
+        first.release()
+        put_source_lock("reuse-me")
+
+        holder = get_source_lock("reuse-me")
+        waiter = get_source_lock("reuse-me")
+        assert holder is waiter
+        assert holder.acquire(blocking=False)
+
+        # the holder gives up its reference while the waiter still has one: the entry must stay
+        put_source_lock("reuse-me")
+        assert _indexing_locks.get("reuse-me") is waiter
+        assert waiter.acquire(blocking=False) is False
+
+        holder.release()
+        assert waiter.acquire(blocking=False)
+        waiter.release()
+        put_source_lock("reuse-me")
+        assert "reuse-me" not in _indexing_locks
+
+
+class TestScheduledJobAfterDelete:
+    """A scheduled run that read the source before a delete must not dispatch for it"""
+
+    @pytest.fixture
+    def file_db(self, tmp_path):
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        from app.models import Base, Source
+
+        engine = create_engine(f"sqlite:///{tmp_path / 'sched.db'}")
+        Base.metadata.create_all(engine)
+        sessions = sessionmaker(bind=engine)
+        with sessions() as db:
+            db.add(Source(
+                id="sched-src", name="Sched", root_path=str(tmp_path),
+                include_patterns='["**/*.txt"]', exclude_patterns="[]",
+            ))
+            db.commit()
+        return engine, sessions
+
+    @staticmethod
+    def _dispatch_mock():
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        dispatcher_cls = Mock()
+        dispatcher_cls.return_value.dispatch = AsyncMock(
+            return_value=SimpleNamespace(successful=0, failed=0)
+        )
+        return dispatcher_cls
+
+    def test_delete_that_commits_before_the_lock_is_obtained_stops_the_run(self, file_db):
+        from app.models import Source
+
+        engine, sessions = file_db
+        svc = SchedulerService(engine)
+        svc.scheduler = Mock()
+        svc.scheduler.get_job.return_value = None
+        dispatcher_cls = self._dispatch_mock()
+
+        class DeleteWhileWaiting:
+            """Lock taken after a delete commits: the scheduler already read the source"""
+
+            def acquire(self, blocking=True):
+                with sessions() as other:
+                    other.delete(other.get(Source, "sched-src"))
+                    other.commit()
+                return True
+
+            def release(self):
+                pass
+
+        with patch("app.services.scheduler.get_source_lock", return_value=DeleteWhileWaiting()), \
+                patch("app.services.scheduler.ScanDispatcher", dispatcher_cls):
+            svc._run_indexing_job("sched-src")
+
+        dispatcher_cls.return_value.dispatch.assert_not_called()
+
+    def test_source_still_present_is_dispatched(self, file_db):
+        engine, _ = file_db
+        svc = SchedulerService(engine)
+        svc.scheduler = Mock()
+        svc.scheduler.get_job.return_value = None
+        dispatcher_cls = self._dispatch_mock()
+
+        with patch("app.services.scheduler.ScanDispatcher", dispatcher_cls):
+            svc._run_indexing_job("sched-src")
+
+        dispatcher_cls.return_value.dispatch.assert_awaited_once()
+
+
+class TestScheduledLocalScanWriterLock:
+    """Another session has to be able to commit while a scheduled local scan waits on Meilisearch"""
+
+    def test_unrelated_write_commits_while_scheduled_scan_waits_on_a_task(self, tmp_path):
+        import json
+        from pathlib import Path
+        from unittest.mock import AsyncMock
+
+        from sqlalchemy import create_engine
+        from sqlalchemy.exc import OperationalError
+        from sqlalchemy.orm import sessionmaker
+
+        from app.config import settings
+        from app.models import AppSetting, Base, IndexedFile, Source
+
+        root = tmp_path / "docs"
+        root.mkdir()
+        files = [str(root / "a.txt"), str(root / "b.txt")]
+        for f in files:
+            Path(f).write_text(f"text of {f}")
+
+        engine = create_engine(f"sqlite:///{tmp_path / 'sched-lock.db'}", connect_args={"timeout": 0.5})
+        Base.metadata.create_all(engine)
+        sessions = sessionmaker(bind=engine)
+        with sessions() as db:
+            db.add(Source(
+                id="lock_sched", name="Lock", root_path=str(root),
+                include_patterns=json.dumps(["**/*.txt"]), exclude_patterns=json.dumps([]),
+            ))
+            db.commit()
+
+        other_writes = []
+
+        async def wait_while_other_session_writes(task_uid, timeout_ms=30000):
+            # the scan has recorded both files and is waiting on the engine
+            with sessions() as other:
+                try:
+                    other.add(AppSetting(key=f"unrelated-{len(other_writes)}", value="written during scan"))
+                    other.commit()
+                    other_writes.append("ok")
+                except OperationalError as e:
+                    other.rollback()
+                    other_writes.append(str(e))
+
+        meili = Mock()
+        meili.index_documents = AsyncMock(side_effect=lambda docs: {"task_uid": len(docs)})
+        meili.wait_for_index_task = AsyncMock(side_effect=wait_while_other_session_writes)
+        meili.delete_documents_confirmed = AsyncMock(return_value={})
+
+        svc = SchedulerService(engine)
+        svc.scheduler = Mock()
+        svc.scheduler.get_job.return_value = None
+
+        scanner = Mock()
+        scanner.scan.return_value = files
+        with patch.object(settings, "meilisearch_batch_size", 1), \
+                patch("app.services.scheduler.meili_service", meili), \
+                patch("app.services.indexer.FileScanner", return_value=scanner):
+            svc._run_indexing_job("lock_sched")
+
+        assert other_writes and all(w == "ok" for w in other_writes)
+        with sessions() as db:
+            rows = db.query(IndexedFile).filter_by(source_id="lock_sched").all()
+            assert sorted(r.path for r in rows) == sorted(files)
+            assert {r.status for r in rows} == {"success"}
+        engine.dispose()

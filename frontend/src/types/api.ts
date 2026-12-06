@@ -293,6 +293,9 @@ export interface SourceStatus {
   scan_schedule?: string | null
   last_scan_at?: string | null
   next_scan_at?: string | null
+  indexing?: boolean // a local scan or reindex is running for this source right now
+  last_reindex_error?: { message: string; at: string } | null // cleared by the next reindex that works
+  location_type?: 'local' | 'agent'
   failed_files: FailedFile[]
 }
 
@@ -314,8 +317,37 @@ export interface HealthResponse {
  * Overall status response from /api/status
  * Note: API returns { sources: [...] }, not a bare array
  */
+/**
+ * Progress of an automatic search index rebuild, from /api/index-rebuild
+ */
+export interface IndexRebuildStatus {
+  state: 'idle' | 'running' | 'waiting_for_agents'
+  total_sources: number
+  completed_sources: number
+  waiting_sources: number
+  started_at: string | null
+}
+
+/** A source a rebuild is holding until its agent is back online (admin Status page) */
+export interface IndexUpgradeFailure {
+  task_uid: number | null
+  message: string
+  action: string
+}
+
+export interface WaitingForAgentSource {
+  source_id: string
+  source_name: string
+  agent_id: string | null
+  agent_name: string | null
+}
+
 export interface StatusResponse {
   sources: SourceStatus[]
+  legacy_mode?: boolean
+  index_empty_without_rebuild?: boolean
+  waiting_for_agents?: WaitingForAgentSource[]
+  index_upgrade_failure?: IndexUpgradeFailure | null
 }
 
 // ============================================================================
@@ -323,25 +355,13 @@ export interface StatusResponse {
 // ============================================================================
 
 /**
- * Indexing statistics from reindex operation
- */
-export interface IndexingStats {
-  total_scanned: number
-  new_files: number
-  modified_files: number
-  unchanged_files: number
-  deleted_files: number
-  successful: number
-  failed: number
-  skipped: number
-}
-
-/**
- * Reindex response from /api/sources/{id}/reindex
+ * Reindex response from /api/sources/{id}/reindex (202). The work runs in the background,
+ * so there are no final stats here.
  */
 export interface ReindexResponse {
   message: string
-  stats: IndexingStats
+  status: string
+  full?: boolean
 }
 
 // ============================================================================

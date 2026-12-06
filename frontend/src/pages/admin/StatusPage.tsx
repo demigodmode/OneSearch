@@ -8,6 +8,9 @@ import { useHealth, useStatus } from '@/hooks/useApi'
 import { clearStaleFailed, queryKeys } from '@/lib/api'
 import type { SourceStatus, FailedFile } from '@/types/api'
 import { cn, formatRelativeTime } from '@/lib/utils'
+import { Alert, AlertDescription } from '@/components/ui/alert'
+
+const MIGRATION_GUIDE_URL = 'https://onesearch.readthedocs.io/en/latest/getting-started/migrate-to-managed-meilisearch/'
 
 // Format date for display
 function formatDate(isoString: string | null | undefined): string {
@@ -26,6 +29,7 @@ function formatDate(isoString: string | null | undefined): string {
 
 // Get source status (with safe defaults for error entries)
 function getSourceHealthStatus(source: SourceStatus): 'healthy' | 'warning' | 'error' {
+  if (source.last_reindex_error) return 'error'
   const failed = source.failed ?? 0
   const successful = source.successful ?? 0
   if (failed > 0 && failed > successful * 0.1) return 'error'
@@ -34,7 +38,7 @@ function getSourceHealthStatus(source: SourceStatus): 'healthy' | 'warning' | 'e
 }
 
 // Failed files list component
-function FailedFilesList({ files, sourceId }: { files: FailedFile[], sourceId: string }) {
+function FailedFilesList({ files, sourceId, onAgent }: { files: FailedFile[], sourceId: string, onAgent: boolean }) {
   const [clearing, setClearing] = useState(false)
   const queryClient = useQueryClient()
 
@@ -59,13 +63,17 @@ function FailedFilesList({ files, sourceId }: { files: FailedFile[], sourceId: s
         <p className="text-xs text-muted-foreground uppercase tracking-wider">
           Failed Files ({files.length})
         </p>
-        <button
-          onClick={handleClear}
-          disabled={clearing}
-          className="text-xs px-2 py-1 rounded bg-secondary/50 hover:bg-secondary disabled:opacity-50 transition-colors"
-        >
-          {clearing ? <><Loader2 className="inline h-3 w-3 mr-1 animate-spin" />Cleaning…</> : 'Clean'}
-        </button>
+        {onAgent ? (
+          <p className="text-xs text-muted-foreground">Run a full reindex to clean these up</p>
+        ) : (
+          <button
+            onClick={handleClear}
+            disabled={clearing}
+            className="text-xs px-2 py-1 rounded bg-secondary/50 hover:bg-secondary disabled:opacity-50 transition-colors"
+          >
+            {clearing ? <><Loader2 className="inline h-3 w-3 mr-1 animate-spin" />Cleaning…</> : 'Clean'}
+          </button>
+        )}
       </div>
       <div className="space-y-2 max-h-48 overflow-y-auto scrollbar-thin">
         {files.map((file, index) => (
@@ -124,7 +132,15 @@ function SourceStatusCard({ source, index }: { source: SourceStatus; index: numb
               'status-dot-error'
             )} />
             <div>
-              <p className="font-medium text-foreground">{source.source_name}</p>
+              <p className="font-medium text-foreground">
+                {source.source_name}
+                {source.indexing && (
+                  <span className="ml-2 inline-flex items-center gap-1 text-xs font-normal text-brand">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    Indexing
+                  </span>
+                )}
+              </p>
               <p className="text-xs text-muted-foreground">
                 Last indexed {formatDate(source.last_indexed_at)}
                 {source.next_scan_at && (
@@ -133,6 +149,15 @@ function SourceStatusCard({ source, index }: { source: SourceStatus; index: numb
                   </span>
                 )}
               </p>
+              {source.last_reindex_error && (
+                <p className="mt-1 flex items-start gap-1 text-xs text-destructive">
+                  <AlertCircle className="mt-px h-3 w-3 shrink-0" />
+                  <span>
+                    Last reindex failed: {source.last_reindex_error.message} &middot;{' '}
+                    {formatDate(source.last_reindex_error.at)}
+                  </span>
+                </p>
+              )}
             </div>
           </div>
 
@@ -172,7 +197,7 @@ function SourceStatusCard({ source, index }: { source: SourceStatus; index: numb
         >
           <div className="overflow-hidden">
             <div className="px-4 pb-4">
-              <FailedFilesList files={source.failed_files} sourceId={source.source_id} />
+              <FailedFilesList files={source.failed_files} sourceId={source.source_id} onAgent={source.location_type === 'agent'} />
             </div>
           </div>
         </div>
@@ -244,6 +269,54 @@ export default function StatusPage() {
           System health and indexing metrics
         </p>
       </div>
+
+      {statusData?.legacy_mode && (
+        <Alert role="note" className="mb-8">
+          <AlertDescription>
+            Legacy mode is deprecated and will be removed in a future version. Moving to managed
+            Meilisearch takes a few steps, see the{' '}
+            <a href={MIGRATION_GUIDE_URL} target="_blank" rel="noopener noreferrer" className="underline">
+              migration guide
+            </a>.
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {statusData?.index_empty_without_rebuild && (
+        <Alert role="note" className="mb-8">
+          <AlertDescription>
+            The search index is empty and automatic rebuilding is turned off (INDEX_AUTO_REBUILD=false).
+            Run a full reindex on your sources from the Sources page.
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {statusData?.index_upgrade_failure && (
+        <Alert role="note" className="mb-8">
+          <AlertDescription>
+            Meilisearch's in-place upgrade failed{statusData.index_upgrade_failure.task_uid !== null ? ` (task ${statusData.index_upgrade_failure.task_uid})` : ''}: {statusData.index_upgrade_failure.message}.
+            The search engine is stuck, so the index isn't rebuilt yet. {statusData.index_upgrade_failure.action}
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {statusData?.waiting_for_agents && statusData.waiting_for_agents.length > 0 && (
+        <Alert role="note" className="mb-8">
+          <AlertDescription>
+            {statusData.waiting_for_agents.length}{' '}
+            {statusData.waiting_for_agents.length === 1
+              ? 'source will rebuild when its agent is back online:'
+              : 'sources will rebuild when their agent is back online:'}
+            <ul className="mt-2 list-disc pl-5">
+              {statusData.waiting_for_agents.map((source) => (
+                <li key={source.source_id}>
+                  {source.source_name} (agent {source.agent_name ?? source.agent_id ?? 'unknown'})
+                </li>
+              ))}
+            </ul>
+          </AlertDescription>
+        </Alert>
+      )}
 
       {/* System status — compact summary */}
       <div

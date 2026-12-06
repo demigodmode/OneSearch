@@ -7,6 +7,8 @@ Meilisearch client wrapper and document indexing
 
 import asyncio
 import logging
+import threading
+import time
 from typing import Any
 
 import meilisearch
@@ -34,6 +36,22 @@ SORTABLE_FIELDS = ["modified_at", "size_bytes", "basename"]
 HEALTH_TIMEOUT_SECONDS = 5
 # Searches, task polling and batch indexing requests share this budget.
 REQUEST_TIMEOUT_SECONDS = 30
+# Local indexing waits on whole batches, and a big batch on a busy engine can take minutes.
+INDEX_TASK_WAIT_MS = 5 * 60 * 1000
+# A request that finds no index retries the connection, but not more often than this.
+RECONNECT_COOLDOWN_SECONDS = 10
+
+
+class IndexTaskFailedError(RuntimeError):
+    """Meilisearch finished the task and did not apply it. Anything a timeout or
+    transport error leaves unknown is a plain exception, not this one."""
+
+
+def _engine_error(result: Any) -> str:
+    """The message Meilisearch put on a failed task, so the Status page can say why."""
+    error = result.get("error") if isinstance(result, dict) else getattr(result, "error", None)
+    message = error.get("message") if isinstance(error, dict) else getattr(error, "message", None)
+    return str(message or "no error message from Meilisearch")
 
 
 class MeilisearchService:
@@ -48,6 +66,9 @@ class MeilisearchService:
         self.client: Client | None = None
         self.health_client: Client | None = None
         self.index: Index | None = None
+        self._last_failed_connect: float | None = None
+        # requests that arrive during a first connect wait here and use its result
+        self._connect_lock = threading.Lock()
 
     def connect(self) -> bool:
         """
@@ -90,6 +111,27 @@ class MeilisearchService:
             logger.error(f"Failed to connect to Meilisearch: {e}")
             return False
 
+    async def _ensure_index(self) -> None:
+        """
+        Connect on first use if the startup connection never got through. A fresh install
+        has nothing to rebuild, so nothing else would retry it. Raises if still unavailable.
+        """
+        if self.index is None:
+            await asyncio.to_thread(self._connect_on_first_use)
+        if self.index is None:
+            raise RuntimeError("Index not initialized")
+
+    def _connect_on_first_use(self) -> None:
+        with self._connect_lock:
+            if self.index is not None:
+                return
+            last = self._last_failed_connect
+            if last is not None and time.monotonic() - last < RECONNECT_COOLDOWN_SECONDS:
+                return
+            # the cooldown only starts once an attempt has actually failed
+            if not self.connect():
+                self._last_failed_connect = time.monotonic()
+
     def _configure_index(self):
         """Configure index settings (searchable, filterable fields)"""
         if not self.index:
@@ -114,6 +156,17 @@ class MeilisearchService:
 
         except Exception as e:
             logger.warning(f"Failed to configure index: {e}")
+
+    def index_generation(self) -> str | None:
+        """Meilisearch's createdAt for the index. It changes when the index is recreated."""
+        if self.client is None or self.index is None:
+            return None
+        try:
+            created = self.client.get_raw_index(INDEX_NAME).get("createdAt")
+        except Exception:
+            logger.warning("Could not read the search index's creation time")
+            return None
+        return created or None
 
     def health_check(self) -> dict[str, Any]:
         """
@@ -171,8 +224,7 @@ class MeilisearchService:
         Returns:
             dict: Task information from Meilisearch
         """
-        if not self.index:
-            raise RuntimeError("Index not initialized")
+        await self._ensure_index()
 
         try:
             # Convert Document objects to dicts if needed
@@ -194,19 +246,27 @@ class MeilisearchService:
             logger.error(f"Failed to index documents: {e}")
             raise
 
-    async def index_documents_confirmed(self, documents: list[Any]) -> dict[str, Any]:
-        """Remote-agent safety boundary: wait for the queued Meili task to succeed."""
+    async def index_documents_confirmed(
+        self, documents: list[Any], timeout_ms: int = 30000
+    ) -> dict[str, Any]:
+        """Wait for the queued Meili task to succeed. Raises with the engine's reason if it didn't."""
         task = await self.index_documents(documents)
         task_id = task.get("task_uid") or task.get("taskUid")
-        if task_id is None or self.client is None:
+        if task_id is None:
             raise RuntimeError("index task confirmation unavailable")
-        result = await asyncio.to_thread(self.client.wait_for_task, task_id, timeout_in_ms=30000)
+        await self.wait_for_index_task(task_id, timeout_ms=timeout_ms)
+        return task
+
+    async def wait_for_index_task(self, task_uid: int, timeout_ms: int = 30000) -> None:
+        """Wait for a document task that was already submitted. Raises with the engine's reason on failure."""
+        if self.client is None:
+            raise RuntimeError("index task confirmation unavailable")
+        result = await asyncio.to_thread(self.client.wait_for_task, task_uid, timeout_in_ms=timeout_ms)
         status = (
             result.get("status") if isinstance(result, dict) else getattr(result, "status", None)
         )
         if status != "succeeded":
-            raise RuntimeError("Meilisearch indexing task failed")
-        return task
+            raise IndexTaskFailedError(f"Meilisearch indexing task failed: {_engine_error(result)}")
 
     async def delete_document(self, document_id: str) -> dict[str, Any]:
         """
@@ -218,8 +278,7 @@ class MeilisearchService:
         Returns:
             dict: Task information
         """
-        if not self.index:
-            raise RuntimeError("Index not initialized")
+        await self._ensure_index()
 
         try:
             # Run blocking HTTP call in thread pool
@@ -245,8 +304,7 @@ class MeilisearchService:
         return task
 
     async def delete_documents_confirmed(self, document_ids: list[str]) -> dict[str, Any]:
-        if not self.index:
-            raise RuntimeError("Index not initialized")
+        await self._ensure_index()
         task = await asyncio.to_thread(self.index.delete_documents, document_ids)
         task_id = (
             task.get("task_uid") if isinstance(task, dict) else getattr(task, "task_uid", None)
@@ -271,8 +329,7 @@ class MeilisearchService:
         Returns:
             dict: Task information
         """
-        if not self.index:
-            raise RuntimeError("Index not initialized")
+        await self._ensure_index()
 
         try:
             # Run blocking HTTP call in thread pool
@@ -284,21 +341,24 @@ class MeilisearchService:
             logger.error(f"Failed to delete documents: {e}")
             raise
 
-    async def delete_documents_by_filter_confirmed(self, filter_str: str) -> dict[str, Any]:
+    async def delete_documents_by_filter_confirmed(
+        self, filter_str: str, timeout_ms: int = 30000
+    ) -> dict[str, Any]:
         """Submit a filtered delete and WAIT for the task to succeed. Raises on failure."""
-        if not self.index:
-            raise RuntimeError("Index not initialized")
+        await self._ensure_index()
         task = await asyncio.to_thread(self.index.delete_documents, filter=filter_str)
         if isinstance(task, dict):
             task_id = task.get("task_uid")
         else:
             task_id = getattr(task, "task_uid", None)
-        result = await asyncio.to_thread(self.client.wait_for_task, task_id, timeout_in_ms=30000)
+        result = await asyncio.to_thread(self.client.wait_for_task, task_id, timeout_in_ms=timeout_ms)
         status_val = getattr(result, "status", None) or (
             result.get("status") if isinstance(result, dict) else None
         )
         if status_val != "succeeded":
-            raise RuntimeError(f"Meilisearch delete task did not succeed: {status_val}")
+            raise RuntimeError(
+                f"Meilisearch delete task did not succeed: {status_val} ({_engine_error(result)})"
+            )
         return result.__dict__ if hasattr(result, "__dict__") else dict(result)
 
     async def get_document(self, document_id: str) -> dict[str, Any] | None:
@@ -311,8 +371,7 @@ class MeilisearchService:
         Returns:
             dict: Document data or None if not found
         """
-        if not self.index:
-            raise RuntimeError("Index not initialized")
+        await self._ensure_index()
 
         try:
             # Run blocking HTTP call in thread pool
@@ -349,8 +408,7 @@ class MeilisearchService:
         Returns:
             dict: Search results with hits, query time, etc.
         """
-        if not self.index:
-            raise RuntimeError("Index not initialized")
+        await self._ensure_index()
 
         try:
             opts: dict[str, Any] = {

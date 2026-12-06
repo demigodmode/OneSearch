@@ -17,8 +17,9 @@ from onesearch_shared import (
 )
 from sqlalchemy import select
 
-from app.models import Agent, AgentBatch, IndexedFile, Source
+from app.models import Agent, AgentBatch, AgentScanEntry, AgentScanPage, IndexedFile, Source
 from app.services.agent_jobs import AgentJobService, JobConflict
+from app.services.reindex_errors import record_reindex_error, reindex_errors
 from app.services.remote_ingest import (
     RemoteIngestService,
     canonical_remote_path,
@@ -257,6 +258,77 @@ async def test_v3_confirmed_delete_failure_rolls_back_completion_guard(remote_jo
 
 
 @pytest.mark.asyncio
+async def test_a_successful_manual_full_scan_clears_the_error_from_a_failed_rebuild(remote_job):
+    db, lease, job = remote_job
+    record_reindex_error(db, "s", RuntimeError("agent could not read the share"))
+    service = RemoteIngestService(db, Search())
+    _settle_page(service, lease, job, files=[])
+
+    await service.reconcile_completion("a", job.id, lease.lease_token)
+    db.commit()
+
+    assert job.status == "completed"
+    assert "s" not in reindex_errors(db)
+
+
+async def _finish_scan(db, service, mode, *, full):
+    source = db.get(Source, "s")
+    source.processing_mode = mode
+    job = AgentJobService(db).enqueue_scan(source, full=full)
+    db.commit()
+    if mode == "on_agent":
+        lease = AgentJobService(db).claim_next("a")
+        db.commit()
+        _settle_page(service, lease, job)
+        await service.reconcile_completion("a", job.id, lease.lease_token)
+    else:
+        job.status, job.lease_token_hash, job.lease_expires_at = "running", None, None
+        db.add_all(
+            [
+                AgentScanPage(
+                    job_id=job.id,
+                    sequence=0,
+                    checksum="0" * 64,
+                    cursor="page:1",
+                    scanned_count=1,
+                    is_final=True,
+                    entry_count=1,
+                ),
+                AgentScanEntry(
+                    job_id=job.id,
+                    page_sequence=0,
+                    path="new.txt",
+                    path_hash=remote_path_hash("new.txt"),
+                    size_bytes=1,
+                    modified_at_ns=1,
+                    needs_processing=False,
+                    outcome_status="skipped",
+                ),
+            ]
+        )
+        db.flush()
+        assert await service.settle_server_parent(job.id) == "completed"
+    db.commit()
+    assert job.status == "completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["on_agent", "on_server"])
+async def test_an_incremental_scan_does_not_clear_a_failed_rebuild(remote_job, mode):
+    db, _lease, failed = remote_job
+    failed.status, failed.active_key, failed.lease_token_hash = "failed", None, None
+    record_reindex_error(db, "s", RuntimeError("rebuild could not restore the files"))
+    db.commit()
+    service = RemoteIngestService(db, Search())
+
+    await _finish_scan(db, service, mode, full=False)
+    assert reindex_errors(db)["s"]["message"] == "rebuild could not restore the files"
+
+    await _finish_scan(db, service, mode, full=True)
+    assert "s" not in reindex_errors(db)
+
+
+@pytest.mark.asyncio
 async def test_v3_reconciliation_removes_all_preview_variants_for_missing_file(
     remote_job, tmp_path, monkeypatch
 ):
@@ -304,3 +376,36 @@ def test_v3_incremental_jobs_do_not_embed_known_file_inventory(remote_job):
     assert payload["protocol_version"] == 3
     assert "known_files" not in payload
     assert "max_scan_files" not in payload["limits"]
+
+
+@pytest.mark.asyncio
+async def test_failed_on_server_child_marks_its_file_failed(remote_job):
+    db, _lease, job = remote_job
+    source = db.get(Source, "s")
+    source.processing_mode = job.processing_mode = "on_server"
+    db.add(IndexedFile(source_id="s", path="old.txt", size_bytes=1, modified_at_ns=10, status="success"))
+    job.status, job.lease_token_hash, job.lease_expires_at = "running", None, None
+    db.add(
+        AgentScanPage(
+            job_id=job.id,
+            sequence=0,
+            checksum="0" * 64,
+            cursor="page:1",
+            scanned_count=1,
+            is_final=True,
+            entry_count=1,
+        )
+    )
+    db.flush()
+    (child,) = AgentJobService(db).enqueue_extract_files(
+        job,
+        [{"path": "old.txt", "size_bytes": 1, "modified_at": 10, "content_hash": None}],
+    )
+    child.status, child.error = "failed", "boom"
+    db.commit()
+
+    assert await RemoteIngestService(db, object()).settle_server_parent(job.id) == "failed"
+    db.commit()
+
+    row = db.scalar(select(IndexedFile).where(IndexedFile.source_id == "s", IndexedFile.path == "old.txt"))
+    assert row.status == "failed" and row.error_message == "boom"

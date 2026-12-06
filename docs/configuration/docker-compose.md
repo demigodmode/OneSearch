@@ -77,7 +77,7 @@ See [Volume Mounts](volume-mounts.md) for more examples. If you run with Podman,
 
 ## Legacy external Meilisearch
 
-Existing two-container installs can keep using `docker-compose.legacy.yml`.
+Legacy mode is deprecated as of 1.9.0 and will be removed in a future version. Existing two-container installs can keep using `docker-compose.legacy.yml` until then. For the move, see [Migrating to managed Meilisearch](../getting-started/migrate-to-managed-meilisearch.md).
 
 Use that when you want to run Meilisearch as a separate service or point OneSearch at your own Meilisearch instance:
 

@@ -83,6 +83,20 @@ def _expect(request, method, path, payload, expected, auth=None, timeout=10):
     return body
 
 
+def background_reindex_error(request, auth, source_id):
+    status, body = request("GET", "/api/status", None, auth, 10)
+    if status != 200 or not isinstance(body, dict):
+        raise SmokeError(f"/api/status returned HTTP {status}, expected 200")
+    for source in body.get("sources", []):
+        if isinstance(source, dict) and source.get("source_id") == source_id:
+            error = source.get("last_reindex_error")
+            if isinstance(error, dict):
+                return str(error.get("message") or "unknown error")
+            if source.get("failed", 0):
+                return f"{source['failed']} fixture file(s) failed to index"
+    return None
+
+
 def exercise_api(
     request,
     username,
@@ -119,21 +133,24 @@ def exercise_api(
     deadline = clock() + deadline_seconds
     if not alive():
         raise SmokeError("container exited before indexing")
+    # the reindex runs in the background (202), so poll search until the fixture shows up
     reindex = _expect(
         request,
         "POST",
         f"/api/sources/{source_id}/reindex",
         None,
-        200,
+        202,
         auth,
         timeout=max(1, deadline - clock()),
     )
-    stats = reindex.get("stats", {})
-    if not isinstance(stats, dict) or stats.get("failed", 0) != 0 or stats.get("successful", 0) < 1:
-        raise SmokeError("fixture indexing reported no successful file or a failure")
+    if reindex.get("status") != "running":
+        raise SmokeError("reindex did not report that it started")
     while True:
         if not alive():
             raise SmokeError("container exited during search")
+        reindex_error = background_reindex_error(request, auth, source_id)
+        if reindex_error:
+            raise SmokeError(f"background reindex failed: {reindex_error}")
         status, body = request(
             "POST", "/api/search", {"q": search_token, "source_id": source_id}, auth, 10
         )

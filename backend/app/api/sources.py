@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -19,7 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from onesearch_shared import BrowseResult
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, selectinload, sessionmaker
 
 from ..config import settings
 from ..db.database import get_db
@@ -43,8 +44,10 @@ from ..services.agent_auth import effective_agent_status
 from ..services.agent_jobs import AgentJobService, JobConflict
 from ..services.app_settings import AppSettingsService
 from ..services.audit import AuditAction, AuditTarget, record_event
-from ..services.indexer import IndexingService
+from ..services.full_reindex_flags import clear_needs_full_reindex
+from ..services.indexer import DELETE_BATCH_SIZE, IndexingService, document_id_for_path
 from ..services.local_browse import LocalBrowseError, list_local_directories
+from ..services.reindex_errors import clear_reindex_error, record_reindex_error
 from ..services.scan_dispatcher import (
     AgentUnavailableError,
     RemoteAgentsDisabledError,
@@ -54,6 +57,7 @@ from ..services.scanner import FileScanner
 from ..services.scheduler import (
     calculate_next_run_time_for_schedule,
     get_source_lock,
+    put_source_lock,
     resolve_effective_schedule,
     validate_interval,
     validate_schedule,
@@ -1065,6 +1069,16 @@ async def delete_source(
     stmt = select(func.count()).where(IndexedFile.source_id == source_id)
     indexed_files_count = db.execute(stmt).scalar() or 0
 
+    # A run still extracting would re-add documents after the purge, so refuse instead of waiting.
+    # Held until the row is gone, so a reindex can't start in between.
+    lock = get_source_lock(source_id)
+    if not lock.acquire(blocking=False):
+        put_source_lock(source_id)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Indexing in progress for source '{source_id}'. Try again when it finishes.",
+        )
+
     # Delete Meilisearch documents, previews, and the source row. Strict: raises if the
     # Meilisearch delete doesn't confirm, leaving the source intact so a retry can finish it.
     from ..services.source_cleanup import purge_source
@@ -1080,10 +1094,49 @@ async def delete_source(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Failed to remove source data; try again.",
         ) from error
+    finally:
+        lock.release()
+        put_source_lock(source_id)
 
+    # source ids can be reused, so don't leave an old failure behind for the next one
+    clear_reindex_error(db, source_id)
+    clear_needs_full_reindex(db, source_id)
     logger.info(f"Deleted source: {source_id} ({indexed_files_count} indexed files removed)")
 
     return None
+
+
+def _run_local_reindex(engine, source_id: str, full: bool, lock: threading.Lock) -> None:
+    """Run a local reindex outside the request. Expects the caller to hold `lock`, releases it."""
+    db = sessionmaker(autocommit=False, autoflush=False, bind=engine)()
+    try:
+        loop = asyncio.new_event_loop()
+        try:
+            stats = loop.run_until_complete(
+                ScanDispatcher(db, meili_service).dispatch(source_id, "manual", full=full)
+            )
+        finally:
+            loop.close()
+
+        source = db.get(Source, source_id)
+        if source is not None:
+            source.last_scan_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            db.commit()
+        if not stats.needs_full_reindex:
+            clear_reindex_error(db, source_id)
+        logger.info(
+            f"Reindex complete for '{source_id}': "
+            f"{stats.successful} successful, {stats.failed} failed, {stats.skipped} skipped"
+        )
+    except Exception as error:
+        db.rollback()
+        logger.exception(f"Reindexing failed for source '{source_id}'")
+        # the 202 is long gone, so the Status page is the only place this can show up
+        record_reindex_error(db, source_id, error)
+    finally:
+        db.close()
+        lock.release()
+        put_source_lock(source_id)
 
 
 @router.post("/{source_id}/reindex")
@@ -1139,70 +1192,37 @@ async def reindex_source(
     # Acquire lock (non-blocking) to prevent concurrent indexing
     lock = get_source_lock(source_id)
     if not lock.acquire(blocking=False):
+        put_source_lock(source_id)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Indexing already in progress for source '{source_id}'",
         )
 
-    logger.info(f"Starting reindex for source: {source_id}")
-
     try:
-        from sqlalchemy.orm import sessionmaker
-        from starlette.concurrency import run_in_threadpool
-
         _audit_source(db, current_user, AuditAction.SOURCE_REINDEXED, source, {"full": full})
         db.commit()
-        db_bind = db.get_bind()
-
-        def sync_index_wrapper():
-            import asyncio
-
-            SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=db_bind)
-            thread_db = SessionLocal()
-
-            try:
-                loop = asyncio.new_event_loop()
-                try:
-                    stats = loop.run_until_complete(
-                        ScanDispatcher(thread_db, meili_service).dispatch(
-                            source_id, "manual", full=full
-                        )
-                    )
-
-                    # Update last_scan_at
-                    source_record = thread_db.get(Source, source_id)
-                    if source_record:
-                        source_record.last_scan_at = datetime.now(timezone.utc).replace(tzinfo=None)
-                        thread_db.commit()
-
-                    return stats
-                finally:
-                    loop.close()
-            finally:
-                thread_db.close()
-
-        stats = await run_in_threadpool(sync_index_wrapper)
-
-        logger.info(
-            f"Reindex complete for '{source_id}': "
-            f"{stats.successful} successful, {stats.failed} failed, {stats.skipped} skipped"
+        # The lock travels with the thread: it is released when the background run ends.
+        thread = threading.Thread(
+            target=_run_local_reindex,
+            args=(db.get_bind(), source_id, full, lock),
+            name=f"reindex-{source_id}",
+            daemon=True,
         )
-
-        return {
-            "message": f"Reindexing completed for source '{source_id}'",
-            "stats": stats.to_dict(),
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Reindexing failed for source '{source_id}': {e}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Reindexing failed due to an internal error",
-        )
-    finally:
+        thread.start()
+    except BaseException:
         lock.release()
+        put_source_lock(source_id)
+        raise
+
+    logger.info(f"Started reindex for source: {source_id} (full={full})")
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content={
+            "message": f"Reindex started for source '{source_id}'",
+            "status": "running",
+            "full": full,
+        },
+    )
 
 
 @router.post("/{source_id}/clear-stale")
@@ -1222,9 +1242,17 @@ async def clear_stale_failed_files(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=f"Source '{source_id}' not found"
         )
+    # Agent paths are relative and the server can't see the agent's disk, so the local scan
+    # would call present files missing. Only a full reindex on the agent cleans those up.
+    if source.location_type == "agent":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cleanup runs on the agent for this source. Run a full reindex instead.",
+        )
 
     lock = get_source_lock(source_id)
     if not lock.acquire(blocking=False):
+        put_source_lock(source_id)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Indexing already in progress for source '{source_id}'",
@@ -1234,7 +1262,8 @@ async def clear_stale_failed_files(
         failed_files = (
             db.execute(
                 select(IndexedFile).where(
-                    IndexedFile.source_id == source_id, IndexedFile.status == "failed"
+                    IndexedFile.source_id == source_id,
+                    IndexedFile.status.in_(("failed", "unconfirmed")),
                 )
             )
             .scalars()
@@ -1257,20 +1286,27 @@ async def clear_stale_failed_files(
         still_failed = 0
         skipped = 0
 
+        missing, present = [], []
         for indexed_file in failed_files:
-            if not Path(indexed_file.path).exists() or indexed_file.path not in current_files:
-                path_hash = hashlib.sha256(indexed_file.path.encode()).hexdigest()[:12]
-                doc_id = f"{source_id}--{path_hash}"
-                try:
-                    await meili_service.delete_document(doc_id)
-                except Exception as e:
-                    logger.warning(
-                        f"Meilisearch delete failed for stale failed file {indexed_file.path}: {e}"
-                    )
-                db.delete(indexed_file)
-                cleared += 1
-                continue
+            gone = not Path(indexed_file.path).exists() or indexed_file.path not in current_files
+            (missing if gone else present).append(indexed_file)
 
+        # Batched, so a slow engine costs one wait per batch, not one per file while the lock is held
+        for start in range(0, len(missing), DELETE_BATCH_SIZE):
+            batch = missing[start : start + DELETE_BATCH_SIZE]
+            doc_ids = [document_id_for_path(source_id, f.path) for f in batch]
+            # Rows stay unless the delete is confirmed, so a failed delete is retried next time
+            try:
+                await meili_service.delete_documents_confirmed(doc_ids)
+            except Exception as e:
+                logger.warning(f"Meilisearch delete failed for {len(batch)} stale failed files: {e}")
+                still_failed += len(batch)
+                continue
+            for indexed_file in batch:
+                db.delete(indexed_file)
+            cleared += len(batch)
+
+        for indexed_file in present:
             result = await indexing_service.retry_failed_file(source, indexed_file.path)
             if result == "success":
                 reindexed += 1
@@ -1292,3 +1328,4 @@ async def clear_stale_failed_files(
         }
     finally:
         lock.release()
+        put_source_lock(source_id)

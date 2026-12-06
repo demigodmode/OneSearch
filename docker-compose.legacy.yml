@@ -1,7 +1,7 @@
 services:
   # Meilisearch - Fast search engine
   meilisearch:
-    image: getmeili/meilisearch:v1.12
+    image: getmeili/meilisearch:v1.59
     container_name: onesearch-meilisearch
     volumes:
       - meilisearch_data:/meili_data
@@ -9,6 +9,9 @@ services:
       - MEILI_MASTER_KEY=${MEILI_MASTER_KEY}
       - MEILI_ENV=production
       - MEILI_NO_ANALYTICS=true
+      # Upgrades an existing index in place (v1.12 -> v1.59) on first start. On an
+      # index that's already current it does nothing, so it can stay on.
+      - MEILI_UPGRADE_DB=true
       # Each indexing thread costs roughly 0.3 GB of memory on top of about 0.6 GB.
       # Meilisearch would otherwise use half the host's cores, whatever the memory limit.
       - MEILI_MAX_INDEXING_THREADS=${MEILI_MAX_INDEXING_THREADS:-4}
@@ -69,6 +72,7 @@ services:
       - AUTH_RATE_LIMIT
       - SCHEDULER_ENABLED
       - SCHEDULE_TIMEZONE
+      - INDEX_AUTO_REBUILD
       - UNSUPPORTED_FILE_POLICY
       - MEDIA_METADATA_MODE
       - RAW_METADATA_MODE

@@ -46,6 +46,16 @@ async def test_confirmed_index_and_delete_require_successful_tasks(connected_ser
 
 
 @pytest.mark.asyncio
+async def test_failed_index_task_reports_the_engine_reason(connected_service):
+    connected_service.index_documents = AsyncMock(return_value={"task_uid": 7})
+    connected_service.client.wait_for_task.return_value = SimpleNamespace(
+        status="failed", error={"message": "Document is too large"}
+    )
+    with pytest.raises(RuntimeError, match="indexing task failed: Document is too large"):
+        await connected_service.index_documents_confirmed([{"id": "x"}])
+
+
+@pytest.mark.asyncio
 async def test_confirmed_batch_delete_waits_for_one_successful_task(connected_service):
     connected_service.index.delete_documents.return_value = {"task_uid": 9}
     connected_service.client.wait_for_task.return_value = {"status": "succeeded"}
@@ -66,6 +76,13 @@ async def test_confirmed_batch_delete_accepts_sdk_task_object(connected_service)
 
 @pytest.fixture
 def service():
+    return MeilisearchService()
+
+
+@pytest.fixture
+def offline_service(monkeypatch):
+    # as if Meilisearch was down, so a request can't connect behind the test's back
+    monkeypatch.setattr(MeilisearchService, "connect", lambda self: False)
     return MeilisearchService()
 
 
@@ -254,9 +271,67 @@ class TestIndexDocuments:
         assert result["task_uid"] == 2
 
     @pytest.mark.asyncio
-    async def test_index_not_initialized(self, service):
+    async def test_index_not_initialized(self, offline_service):
         with pytest.raises(RuntimeError, match="Index not initialized"):
-            await service.index_documents([{"id": "x"}])
+            await offline_service.index_documents([{"id": "x"}])
+
+
+class TestFirstUseReconnect:
+    @pytest.mark.asyncio
+    async def test_a_failed_startup_connection_is_retried_on_first_index(self, service, monkeypatch):
+        # startup connect() failed, then Meilisearch came up and the first source gets indexed
+        attempts = []
+
+        def connect_once_it_is_up(self):
+            attempts.append(True)
+            self.index = Mock()
+            self.index.add_documents.return_value = _fake_task(task_uid=9)
+            return True
+
+        monkeypatch.setattr(MeilisearchService, "connect", connect_once_it_is_up)
+
+        result = await service.index_documents([{"id": "doc1", "content": "hi"}])
+
+        assert result["task_uid"] == 9
+        assert len(attempts) == 1
+
+    @pytest.mark.asyncio
+    async def test_callers_during_a_slow_first_connect_wait_for_it(self, service, monkeypatch):
+        attempts = []
+
+        def slow_connect(self):
+            attempts.append(True)
+            time.sleep(0.3)
+            self.index = Mock()
+            self.index.add_documents.return_value = _fake_task(task_uid=7)
+            return True
+
+        monkeypatch.setattr(MeilisearchService, "connect", slow_connect)
+
+        first, second = await asyncio.gather(
+            service.index_documents([{"id": "a", "content": "hi"}]),
+            service.index_documents([{"id": "b", "content": "hi"}]),
+        )
+
+        assert first["task_uid"] == 7 and second["task_uid"] == 7
+        assert len(attempts) == 1
+
+    @pytest.mark.asyncio
+    async def test_reconnect_attempts_are_spaced_out_while_meilisearch_is_down(self, service, monkeypatch):
+        attempts = []
+
+        def still_down(self):
+            attempts.append(True)
+            return False
+
+        monkeypatch.setattr(MeilisearchService, "connect", still_down)
+
+        with pytest.raises(RuntimeError, match="Index not initialized"):
+            await service.search("hello")
+        with pytest.raises(RuntimeError, match="Index not initialized"):
+            await service.search("hello")
+
+        assert len(attempts) == 1
 
 
 class TestDeleteDocument:
@@ -271,9 +346,9 @@ class TestDeleteDocument:
         connected_service.index.delete_document.assert_called_once_with("doc1")
 
     @pytest.mark.asyncio
-    async def test_delete_not_initialized(self, service):
+    async def test_delete_not_initialized(self, offline_service):
         with pytest.raises(RuntimeError, match="Index not initialized"):
-            await service.delete_document("doc1")
+            await offline_service.delete_document("doc1")
 
 
 class TestDeleteDocumentsByFilter:
@@ -296,9 +371,9 @@ class TestDeleteDocumentsByFilter:
         assert fake_index.filter == "source_id = 'src1'"
 
     @pytest.mark.asyncio
-    async def test_delete_by_filter_not_initialized(self, service):
+    async def test_delete_by_filter_not_initialized(self, offline_service):
         with pytest.raises(RuntimeError, match="Index not initialized"):
-            await service.delete_documents_by_filter("source_id = 'src1'")
+            await offline_service.delete_documents_by_filter("source_id = 'src1'")
 
 
 class TestGetDocument:
@@ -334,9 +409,9 @@ class TestGetDocument:
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_get_document_not_initialized(self, service):
+    async def test_get_document_not_initialized(self, offline_service):
         with pytest.raises(RuntimeError, match="Index not initialized"):
-            await service.get_document("doc1")
+            await offline_service.get_document("doc1")
 
 
 class TestSearch:
@@ -357,9 +432,9 @@ class TestSearch:
         assert call_args[0][1]["filter"] == ["source_id = 'src1'"]
 
     @pytest.mark.asyncio
-    async def test_search_not_initialized(self, service):
+    async def test_search_not_initialized(self, offline_service):
         with pytest.raises(RuntimeError, match="Index not initialized"):
-            await service.search("test")
+            await offline_service.search("test")
 
 
 class TestConfigureIndex:

@@ -12,7 +12,7 @@ def test_api_reindex_source_can_request_full_rebuild():
 
     def fake_request(method, endpoint, **kwargs):
         calls.append((method, endpoint, kwargs))
-        return {"stats": {}}
+        return {"status": "running"}
 
     api._request = fake_request
 
@@ -30,7 +30,7 @@ def test_source_reindex_full_flag_calls_full_reindex(monkeypatch):
 
         def reindex_source(self, source_id, full=False):
             calls.append((source_id, full))
-            return {"stats": {"total_scanned": 1, "successful": 1}}
+            return {"message": "Reindex started for source 'docs'", "status": "running", "full": full}
 
     monkeypatch.setattr(Context, "get_api", lambda self: FakeAPI())
 
@@ -40,3 +40,6 @@ def test_source_reindex_full_flag_calls_full_reindex(monkeypatch):
     assert result.exit_code == 0
     assert calls == [("docs", True)]
     assert "Full reindexing source" in result.output
+    assert "Reindex started for" in result.output
+    assert "onesearch status docs" in result.output
+    assert "Reindex completed" not in result.output

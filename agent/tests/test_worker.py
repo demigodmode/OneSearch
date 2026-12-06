@@ -1,5 +1,6 @@
 import asyncio
 import multiprocessing
+import os
 import time
 from pathlib import Path
 
@@ -1127,6 +1128,157 @@ async def test_v3_scan_pages_only_changed_files_and_submits_outcomes(monkeypatch
     assert [
         (result.path, result.status.value) for result in client.outcomes[0].outcome.results
     ] == [("changed.txt", "indexed")]
+    assert [completion.status.value for completion in client.completions] == ["succeeded"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX modes that root ignores")
+async def test_v3_scan_reports_unreadable_file_as_failed_and_keeps_the_rest(tmp_path):
+    from onesearch_shared import BatchAck, ScanCheckpoint, ScanManifestPageAck, ScanPageOutcomeAck
+
+    (tmp_path / "locked.txt").write_text("secret")
+    (tmp_path / "ok.txt").write_text("fine")
+    (tmp_path / "locked.txt").chmod(0)
+
+    class Client:
+        def __init__(self):
+            self.outcomes, self.completions = [], []
+
+        async def job_heartbeat(self, *args):
+            pass
+
+        async def submit_manifest_page(self, _job, page, _token):
+            return ScanManifestPageAck(
+                job_id="j",
+                sequence=page.page.sequence,
+                checksum=page.checksum,
+                accepted_count=len(page.page.files),
+                changed_paths=sorted(file.path for file in page.page.files),
+                checkpoint=page.page.checkpoint,
+            )
+
+        async def submit_batch(self, _job, batch, _token):
+            return BatchAck(batch_id=batch.batch_id, accepted_count=len(batch.documents))
+
+        async def submit_page_outcome(self, _job, outcome, _token):
+            self.outcomes.append(outcome)
+            return ScanPageOutcomeAck(
+                job_id="j",
+                sequence=outcome.outcome.sequence,
+                checksum=outcome.checksum,
+                settled_count=len(outcome.outcome.results),
+                checkpoint=ScanCheckpoint(cursor="page:0", scanned_count=2),
+            )
+
+        async def complete(self, _job, completion, _token):
+            self.completions.append(completion)
+
+    client = Client()
+    try:
+        await worker_module.run_scan_job(
+            _v3_scan_lease(root_path=str(tmp_path)),
+            client,
+            roots=[AllowedRoot(root_id="r", path=str(tmp_path))],
+            state_dir=tmp_path.parent / f"{tmp_path.name}-state",
+        )
+    finally:
+        os.chmod(tmp_path / "locked.txt", 0o644)
+
+    results = {item.path: item for item in client.outcomes[0].outcome.results}
+    assert results["ok.txt"].status.value == "indexed"
+    assert results["locked.txt"].status.value == "failed"
+    assert results["locked.txt"].error
+    assert str(tmp_path) not in results["locked.txt"].error
+    assert [completion.status.value for completion in client.completions] == ["succeeded"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX modes that root ignores")
+async def test_v3_scan_with_unreadable_folder_fails_only_that_job(tmp_path):
+    locked = tmp_path / "private"
+    locked.mkdir()
+    (locked / "a.txt").write_text("a")
+    locked.chmod(0)
+
+    class Client:
+        def __init__(self):
+            self.completions = []
+
+        async def job_heartbeat(self, *args):
+            pass
+
+        async def complete(self, _job, completion, _token):
+            self.completions.append(completion)
+
+    client = Client()
+    try:
+        await worker_module.run_scan_job(
+            _v3_scan_lease(root_path=str(tmp_path)),
+            client,
+            roots=[AllowedRoot(root_id="r", path=str(tmp_path))],
+            state_dir=tmp_path.parent / f"{tmp_path.name}-state",
+        )
+    finally:
+        os.chmod(locked, 0o755)
+
+    assert [completion.status.value for completion in client.completions] == ["failed"]
+    assert str(tmp_path) not in (client.completions[0].detail or "")
+
+
+@pytest.mark.asyncio
+async def test_v3_scan_fails_only_a_document_too_big_for_one_batch(tmp_path):
+    from onesearch_shared import BatchAck, ScanCheckpoint, ScanManifestPageAck, ScanPageOutcomeAck
+
+    (tmp_path / "big.txt").write_text("x" * 3000)
+    (tmp_path / "small.txt").write_text("fine")
+
+    class Client:
+        def __init__(self):
+            self.outcomes, self.completions = [], []
+
+        async def job_heartbeat(self, *args):
+            pass
+
+        async def submit_manifest_page(self, _job, page, _token):
+            return ScanManifestPageAck(
+                job_id="j",
+                sequence=page.page.sequence,
+                checksum=page.checksum,
+                accepted_count=len(page.page.files),
+                changed_paths=sorted(file.path for file in page.page.files),
+                checkpoint=page.page.checkpoint,
+            )
+
+        async def submit_batch(self, _job, batch, _token):
+            return BatchAck(batch_id=batch.batch_id, accepted_count=len(batch.documents))
+
+        async def submit_page_outcome(self, _job, outcome, _token):
+            self.outcomes.append(outcome)
+            return ScanPageOutcomeAck(
+                job_id="j",
+                sequence=outcome.outcome.sequence,
+                checksum=outcome.checksum,
+                settled_count=len(outcome.outcome.results),
+                checkpoint=ScanCheckpoint(cursor="page:0", scanned_count=2),
+            )
+
+        async def complete(self, _job, completion, _token):
+            self.completions.append(completion)
+
+    lease = _v3_scan_lease(root_path=str(tmp_path))
+    lease.payload["limits"].update(max_snapshot_bytes=10_000, max_batch_bytes=2_000)
+    client = Client()
+    await worker_module.run_scan_job(
+        lease,
+        client,
+        roots=[AllowedRoot(root_id="r", path=str(tmp_path))],
+        state_dir=tmp_path.parent / f"{tmp_path.name}-state",
+    )
+
+    results = {item.path: item for item in client.outcomes[0].outcome.results}
+    assert results["small.txt"].status.value == "indexed"
+    assert results["big.txt"].status.value == "failed"
+    assert results["big.txt"].error == "document is too large to index in one batch"
     assert [completion.status.value for completion in client.completions] == ["succeeded"]
 
 

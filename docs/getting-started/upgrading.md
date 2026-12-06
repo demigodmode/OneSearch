@@ -67,6 +67,48 @@ There is no major-only tag like `1`.
 
 ---
 
+## Upgrading to 1.9.0
+
+Nothing to set up. Pull the new image and restart as usual.
+
+1.9.0 ships a newer search engine, Meilisearch v1.59 instead of v1.12. The index it keeps on disk has a new format, so on the first start Meilisearch converts your existing index in place. Your documents, sources and users stay as they are. On a small library this takes a second or two. On a big one, give the first start a bit longer before you worry.
+
+If Meilisearch says the index is too old to convert, OneSearch deletes it and rebuilds it from your sources by itself. While it runs, everyone sees a banner saying search results are incomplete, with a count of sources done. Sources on a remote agent that's offline wait until the agent is back. Once only those are left, the banner goes away and admins see a note on the Status page listing them. You can turn the automatic rebuild off with `INDEX_AUTO_REBUILD=false`, see [Environment variables](../configuration/environment-variables.md).
+
+Any other conversion failure leaves the index alone, so nothing is deleted by mistake. You'll notice it one of two ways: the Status page shows a failed upgrade and what to do, or search stays unavailable and the logs show Meilisearch restarting over and over. Recovery is manual:
+
+- **Default setup (managed Meilisearch):** restart OneSearch. If it fails again, stop the stack, delete the search index volume and start it again.
+- **Two-container setup:** restart the Meilisearch container, not OneSearch. If it fails again, stop the stack, delete the `meilisearch_data` volume and start it again.
+
+After the index volume is gone, OneSearch rebuilds the index by itself if `INDEX_AUTO_REBUILD` is on. If it's off, run a **Full reindex** on each source.
+
+The image is bigger than before, because the new Meilisearch binary is.
+
+Once 1.9.0 has converted the index, an older OneSearch can't read it and won't start at all, so the whole app is down, not just search. If you need to go back to 1.8.x, stop OneSearch, delete the index volume, start the older image, then run a **Full reindex** on each source:
+
+```bash
+docker compose down
+docker volume ls | grep onesearch_index   # the name starts with your compose project name
+docker volume rm <that volume>
+```
+
+Only the index volume goes. Your data volume (sources, users, settings) stays.
+
+If you run the two-container setup (`docker-compose.legacy.yml`), note that legacy mode is deprecated. It still works in 1.9.0, with your current Meilisearch. It will be removed in a future version, so plan the move with [Migrating to managed Meilisearch](migrate-to-managed-meilisearch.md). Admins see a note about this on the Status page. The 1.9.0 legacy compose file moves Meilisearch to v1.59 and converts its index on first start too. That only happens if you replace your compose file with the new one, and it's optional for now.
+
+**Going back, two-container setup.** If you already switched to the 1.9.0 legacy compose file, its Meilisearch has converted the index to v1.59. Going back to 1.8.x means going back to Meilisearch v1.12 as well. Keep your own compose file and change only the image pins:
+
+1. Stop the stack: `docker compose down`
+2. Open your `docker-compose.yml` and change two image lines. The Meilisearch service goes back to `getmeili/meilisearch:v1.12`. The app goes back to `ghcr.io/demigodmode/onesearch:1.8.1`. You can also set that in `.env` with `ONESEARCH_IMAGE=ghcr.io/demigodmode/onesearch:1.8.1`. Leave the rest of the file alone.
+3. Check your mounts before you remove anything. The app's `volumes:` should still list every source folder you added, like `/mnt/nas/docs:/mnt/nas/docs`. A full reindex reads sources from those paths inside the container, so a missing one fails. Also note your compose project name. It's the folder the stack runs from, unless you set `name:` at the top of the file, and the volume names start with it.
+4. Find the index volume. In the legacy setup it's called `meilisearch_data`, with your project name in front: `docker volume ls | grep meilisearch_data`
+5. Remove that volume: `docker volume rm <that volume>`
+6. Start again with `docker compose up -d`, then run a **Full reindex** on each source.
+
+Keep the app's data volume (`onesearch_data`). It holds your sources, users and settings. Only the Meilisearch index goes.
+
+---
+
 ## Upgrading to 1.8.1
 
 Nothing to set up. Search now also looks at a file's tags, keywords, subject and author (Markdown front matter, Office properties and PDF info). Files that are already indexed only get this after a **Full reindex** of their source on the Sources page. A normal Reindex isn't enough, because it skips files that haven't changed.
@@ -117,7 +159,7 @@ New installs use a single OneSearch container with managed Meilisearch. Existing
 
 If you want to migrate, back up your compose/env files, keep the OneSearch data volume mounted at `/app/data`, add the managed index volume at `/app/meili_data`, and run a full reindex for each source after startup.
 
-If you want to stay on the two-container setup, use `docker-compose.legacy.yml`. That mode is still supported for existing installs and advanced deployments, but you manage Meilisearch version compatibility yourself.
+If you want to stay on the two-container setup, use `docker-compose.legacy.yml`. That mode is deprecated as of 1.9.0 and will be removed in a future version. Until then it's still supported for existing installs and advanced deployments, but you manage Meilisearch version compatibility yourself.
 
 The search index is derived from your configured sources, so it can be rebuilt if needed. The source files and OneSearch database are the important data to preserve. For the step-by-step flow, see [Migrating to managed Meilisearch](migrate-to-managed-meilisearch.md).
 

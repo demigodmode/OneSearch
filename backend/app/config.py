@@ -5,6 +5,7 @@
 Application configuration using pydantic-settings
 Loads settings from environment variables
 """
+import os
 from typing import Literal
 
 from pydantic import field_validator, model_validator
@@ -53,6 +54,9 @@ class Settings(BaseSettings):
 
     # Source path restrictions (comma-separated allowed parent dirs)
     allowed_source_paths: str = "/data"
+
+    # Rebuild every source at startup when the search index comes back empty
+    index_auto_rebuild: bool = True
 
     # Scheduler settings
     scheduler_enabled: bool = True
@@ -134,3 +138,11 @@ class Settings(BaseSettings):
 
 # Global settings instance
 settings = Settings()
+
+
+def legacy_meili_mode() -> bool:
+    """True when OneSearch isn't running its own Meilisearch. Deprecated, to be removed in a future version.
+
+    Reads the same variable the container's entrypoint and supervisord config check.
+    """
+    return os.environ.get("ONESEARCH_MANAGED_MEILI", "false").lower() != "true"

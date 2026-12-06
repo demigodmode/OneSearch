@@ -14,7 +14,10 @@ let auth = {
   setupRequired: false,
 }
 vi.mock('@/contexts/useAuth', () => ({ useAuth: () => ({ ...auth, logout: vi.fn() }) }))
-vi.mock('@/hooks/useApi', () => ({ useAppSettings: () => ({ data: { remote_agents_enabled: false } }) }))
+vi.mock('@/hooks/useApi', () => ({
+  useAppSettings: () => ({ data: { remote_agents_enabled: false } }),
+  useIndexRebuild: () => ({ data: undefined }),
+}))
 
 function renderAdminRoute(path = '/admin/sources') {
   return render(

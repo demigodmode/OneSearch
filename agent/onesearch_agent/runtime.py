@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import platform
 import time
 
 from . import __version__
 from .client import AgentDisabled, AgentError, AgentIncompatible, AgentPending, AgentRevoked
+from .credentials import CredentialError
+from .update import UpdateError
+
+logger = logging.getLogger(__name__)
 
 
 async def run_runtime(
@@ -71,7 +76,14 @@ async def run_runtime(
                 started = monotonic()
                 lease = await client.claim()
                 if lease is not None:
-                    await worker(lease, client)
+                    try:
+                        await worker(lease, client)
+                    except (AgentError, CredentialError, UpdateError):
+                        raise
+                    except Exception as error:
+                        # A job that blows up must not take the agent down. Its lease
+                        # expires on the server, which requeues the job.
+                        logger.error("agent job failed unexpectedly (%s)", type(error).__name__)
                     handled = True
                 else:
                     # Time only the claim so a long-poll's own wait paces us.

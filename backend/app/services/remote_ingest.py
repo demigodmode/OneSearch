@@ -36,6 +36,7 @@ from ..models import (
 from ..schemas import Document
 from .agent_jobs import AgentJobService, JobConflict
 from .preview_assets import app_data_preview_directory, delete_preview
+from .reindex_errors import clear_reindex_error, record_reindex_error
 
 
 def canonical_remote_path(path: str) -> str:
@@ -51,6 +52,10 @@ def canonical_remote_path(path: str) -> str:
 
 def remote_document_id(source_id: str, path: str) -> str:
     return f"{source_id}--{remote_path_hash(path)[:12]}"
+
+
+def _is_full_scan(job: AgentJob) -> bool:
+    return bool(json.loads(job.payload).get("full"))
 
 
 class RemoteIngestService:
@@ -110,6 +115,66 @@ class RemoteIngestService:
             ):
                 indexed.setdefault(item.path, item)
         return indexed
+
+    def _mark_failed(self, job_id: str, source_id: str, failures: dict[str, str]) -> None:
+        # the old success row would make the next incremental scan skip the file
+        if not failures:
+            return
+        indexed = self._indexed_by_path(source_id, list(failures))
+        paths = list(failures)
+        staged = {}
+        for start in range(0, len(paths), 400):
+            for entry in self.db.scalars(
+                select(AgentScanEntry).where(
+                    AgentScanEntry.job_id == job_id,
+                    AgentScanEntry.path.in_(paths[start : start + 400]),
+                )
+            ):
+                staged[entry.path] = entry
+        for path, error in failures.items():
+            row = indexed.get(path)
+            if row is not None:
+                row.status, row.error_message = "failed", error
+                continue
+            # A file with no row yet still needs one, or it counts as failed but never lists.
+            entry = staged.get(path)
+            size_bytes = entry.size_bytes if entry is not None else None
+            modified_ns = entry.modified_at_ns if entry is not None else None
+            self.db.add(
+                IndexedFile(
+                    source_id=source_id,
+                    path=path,
+                    size_bytes=size_bytes,
+                    modified_at=(
+                        None
+                        if modified_ns is None
+                        else datetime.fromtimestamp(
+                            modified_ns // 1_000_000_000, timezone.utc
+                        ).replace(tzinfo=None)
+                    ),
+                    modified_at_ns=modified_ns,
+                    indexed_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                    status="failed",
+                    error_message=error,
+                )
+            )
+
+    def _settle_full_error(self, job: AgentJob) -> None:
+        failed = self.db.scalar(
+            select(func.count(AgentScanEntry.id)).where(
+                AgentScanEntry.job_id == job.id, AgentScanEntry.outcome_status == "failed"
+            )
+        )
+        if failed:
+            noun = "file" if failed == 1 else "files"
+            record_reindex_error(
+                self.db,
+                job.source_id,
+                RuntimeError(f"{failed} {noun} failed during the full reindex"),
+                commit=False,
+            )
+        else:
+            clear_reindex_error(self.db, job.source_id, commit=False)
 
     def _first_staged_path(self, job_id: str, paths: list[str]) -> str | None:
         for start in range(0, len(paths), 400):
@@ -322,6 +387,15 @@ class RemoteIngestService:
             entry = changed[path]
             entry.outcome_status = result.status.value
             entry.failure_error = result.error
+        self._mark_failed(
+            job_id,
+            job.source_id,
+            {
+                path: result.error or "extraction failed"
+                for path, result in results.items()
+                if result.status is ScanPathOutcomeStatus.FAILED
+            },
+        )
         page.outcome_checksum = submission.checksum
         page.settled_at = datetime.now(timezone.utc).replace(tzinfo=None)
         job.checkpoint = json.dumps(
@@ -535,6 +609,15 @@ class RemoteIngestService:
         ):
             return "running"
         if any(child.status in {"failed", "cancelled"} for child in children):
+            self._mark_failed(
+                parent.id,
+                parent.source_id,
+                {
+                    json.loads(child.payload)["path"]: child.error or "remote extraction failed"
+                    for child in children
+                    if child.status == "failed"
+                },
+            )
             parent.status, parent.error, parent.active_key, parent.completed_at = (
                 "failed",
                 "remote child extraction failed",
@@ -599,6 +682,9 @@ class RemoteIngestService:
             )
             self.db.delete(row)
         self.db.flush()
+        # an incremental scan only looks at files it already knows, so it can't prove a failed rebuild is fixed
+        if _is_full_scan(parent):
+            clear_reindex_error(self.db, parent.source_id, commit=False)
         return "completed"
 
     def enqueue_staged_server_extractions(
@@ -683,3 +769,5 @@ class RemoteIngestService:
             )
             self.db.delete(row)
         self.db.flush()
+        if _is_full_scan(job):
+            self._settle_full_error(job)

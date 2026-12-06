@@ -50,7 +50,7 @@ def _send_extraction_message(connection, payload) -> None:
     data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     if len(data) > 1_000_000:
         data = (
-            b'{"error_type":"RemoteExtractionError","error":"extraction result exceeds IPC limit"}'
+            b'{"error_type":"RemoteExtractionError","error":"document is too large to index in one batch"}'
         )
     connection.send_bytes(data)
 

@@ -211,7 +211,8 @@ class OneSearchAPI:
             full: If true, clear metadata and rebuild every file from scratch.
 
         Returns:
-            Reindex result with statistics.
+            The backend's acknowledgement. The reindex runs in the background,
+            so this has no final statistics.
         """
         suffix = "?full=true" if full else ""
         return self._request("POST", f"/api/sources/{source_id}/reindex{suffix}")

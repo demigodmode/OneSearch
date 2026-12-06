@@ -578,3 +578,17 @@ def test_extract_fanout_retry_coalesces_same_staged_inventory(db_session, remote
     assert len(AgentJobService(db_session).enqueue_extract_files(parent, files)) == 1
     assert len(AgentJobService(db_session).enqueue_extract_files(parent, files)) == 1
     assert db_session.query(AgentJob).filter_by(kind="extract_file").count() == 1
+
+
+def test_oversized_extraction_result_reads_as_a_too_large_file():
+    import json
+
+    from app.services.remote_files import _send_extraction_message
+
+    class Pipe:
+        def send_bytes(self, data):
+            self.data = data
+
+    pipe = Pipe()
+    _send_extraction_message(pipe, {"document": {"content": "x" * 1_100_000}})
+    assert json.loads(pipe.data)["error"] == "document is too large to index in one batch"

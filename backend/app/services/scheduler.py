@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from ..config import settings
 from ..models import Source, _utcnow
 from ..services.audit_retention import purge_old_audit_events
+from ..services.reindex_errors import clear_reindex_error, record_reindex_error
 from ..services.indexer import IndexingService  # noqa: F401 - legacy patch target
 from ..services.scan_dispatcher import (
     AgentUnavailableError,
@@ -37,8 +38,10 @@ SCHEDULE_PRESETS = {
     "@weekly": "0 2 * * 0",  # Sunday 2 AM
 }
 
-# Per-source locks to prevent concurrent indexing
+# Per-source locks to prevent concurrent indexing. Each get_source_lock() call takes a
+# reference that put_source_lock() drops, so an entry goes away once nobody holds or waits on it.
 _indexing_locks: dict[str, threading.Lock] = {}
+_indexing_lock_refs: dict[str, int] = {}
 _locks_lock = threading.Lock()
 
 
@@ -46,7 +49,27 @@ def get_source_lock(source_id: str) -> threading.Lock:
     with _locks_lock:
         if source_id not in _indexing_locks:
             _indexing_locks[source_id] = threading.Lock()
+        _indexing_lock_refs[source_id] = _indexing_lock_refs.get(source_id, 0) + 1
         return _indexing_locks[source_id]
+
+
+def put_source_lock(source_id: str) -> None:
+    """Drop the reference taken by get_source_lock(). Call after releasing, or after giving up."""
+    with _locks_lock:
+        refs = _indexing_lock_refs.get(source_id, 0) - 1
+        if refs > 0:
+            _indexing_lock_refs[source_id] = refs
+            return
+        _indexing_lock_refs.pop(source_id, None)
+        lock = _indexing_locks.get(source_id)
+        if lock is not None and not lock.locked():
+            _indexing_locks.pop(source_id, None)
+
+
+def source_lock_held(source_id: str) -> bool:
+    """Check whether a run holds the lock, without creating or referencing an entry."""
+    lock = _indexing_locks.get(source_id)
+    return lock is not None and lock.locked()
 
 
 def resolve_cron(schedule: str) -> str:
@@ -424,34 +447,59 @@ class SchedulerService:
             if not source:
                 logger.warning("Scheduled job source not found, skipping")
                 return
-            if getattr(source, "location_type", "local") != "agent":
+            is_local = getattr(source, "location_type", "local") != "agent"
+            if is_local:
                 lock = get_source_lock(source_id)
                 lock_acquired = lock.acquire(blocking=False)
                 if not lock_acquired:
                     logger.warning(f"Skipping scheduled index for '{source_id}' - already running")
                     return
+            # The first read can be stale: a delete may have committed while we waited for
+            # the lock. Ending the transaction and re-reading drops that cached copy.
+            db.rollback()
+            source = db.get(Source, source_id, populate_existing=True)
+            if source is None or (getattr(source, "location_type", "local") != "agent") != is_local:
+                logger.info(f"Scheduled index for '{source_id}' skipped, source was removed or moved")
+                return
+            # Local scans get their own session with autoflush off. With autoflush on, each lookup
+            # during the scan flushes pending inserts and holds SQLite's writer lock until the run ends.
+            dispatch_db = db
+            if is_local:
+                dispatch_db = sessionmaker(autocommit=False, autoflush=False, bind=self.engine)()
             loop = asyncio.new_event_loop()
             try:
                 result = loop.run_until_complete(
-                    ScanDispatcher(db, meili_service).dispatch(source_id, "schedule")
+                    ScanDispatcher(dispatch_db, meili_service).dispatch(source_id, "schedule")
                 )
             except (RemoteAgentsDisabledError, AgentUnavailableError):
                 logger.info("Scheduled remote dispatch unavailable for source '%s'", source_id)
                 return
+            except Exception as error:
+                if lock is not None:
+                    dispatch_db.rollback()
+                    record_reindex_error(db, source_id, error)
+                raise
             finally:
                 loop.close()
+                if dispatch_db is not db:
+                    dispatch_db.close()
             job = self.scheduler.get_job(f"index-{source_id}")
             if job and job.next_run_time:
                 source.next_scan_at = job.next_run_time.replace(tzinfo=None)
-            if getattr(source, "location_type", "local") != "agent":
+            if is_local:
                 source.last_scan_at = datetime.now(timezone.utc).replace(tzinfo=None)
                 logger.info(
                     f"Scheduled indexing complete for '{source.name}': {result.successful} indexed, {result.failed} failed"
                 )
             db.commit()
+            # remote dispatch returns a job, which has no such flag
+            if lock is not None and not getattr(result, "needs_full_reindex", False):
+                clear_reindex_error(db, source_id)
         finally:
-            if lock is not None and lock_acquired:
-                lock.release()
+            if lock is not None:
+                if lock_acquired:
+                    lock.release()
+                put_source_lock(source_id)
             db.close()
 
     def remove_source(self, source_id: str):
@@ -462,5 +510,9 @@ class SchedulerService:
             self.scheduler.remove_job(f"index-{source_id}")
         except Exception:
             pass
+        # A delete may be holding the lock while it purges. Dropping it then would let a new
+        # reindex get a fresh lock before the source row is gone.
         with _locks_lock:
-            _indexing_locks.pop(source_id, None)
+            lock = _indexing_locks.get(source_id)
+            if lock is not None and not lock.locked() and not _indexing_lock_refs.get(source_id):
+                _indexing_locks.pop(source_id, None)

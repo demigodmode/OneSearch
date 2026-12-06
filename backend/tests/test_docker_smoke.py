@@ -50,7 +50,8 @@ def test_api_sequence_authenticates_indexes_and_checks_fixture_hit():
             "/api/auth/setup": (200, {"access_token": "setup-secret"}),
             "/api/auth/login": (200, {"access_token": "login-secret"}),
             "/api/sources": (201, {"id": "smoke-source", "root_path": "/smoke-fixture"}),
-            "/api/sources/smoke-source/reindex": (200, {"stats": {"successful": 1, "failed": 0}}),
+            "/api/sources/smoke-source/reindex": (202, {"status": "running", "full": False}),
+            "/api/status": (200, {"sources": [{"source_id": "smoke-source", "failed": 0, "last_reindex_error": None}]}),
             "/api/search": (
                 200,
                 {"results": [{"source_id": "smoke-source", "path": "/smoke-fixture/fixture.txt"}]},
@@ -76,15 +77,17 @@ def test_api_sequence_authenticates_indexes_and_checks_fixture_hit():
         "/api/auth/login",
         "/api/sources",
         "/api/sources/smoke-source/reindex",
+        "/api/status",
         "/api/search",
         "/api/search",
     ]
     assert calls[2][2]["root_path"] == "/smoke-fixture"
     assert calls[3][3] == "login-secret"
-    assert calls[4][2]["q"] == "uniquequery"
     assert calls[4][3] == "login-secret"
-    assert calls[5][2]["q"] != "uniquequery"
+    assert calls[5][2]["q"] == "uniquequery"
     assert calls[5][3] == "login-secret"
+    assert calls[6][2]["q"] != "uniquequery"
+    assert calls[6][3] == "login-secret"
 
 
 def test_api_sequence_rejects_wrong_source_or_missing_fixture_hit():
@@ -96,7 +99,9 @@ def test_api_sequence_rejects_wrong_source_or_missing_fixture_hit():
         if path == "/api/sources":
             return 201, {"id": "smoke-source", "root_path": "/smoke-fixture"}
         if path.endswith("/reindex"):
-            return 200, {"stats": {"successful": 1, "failed": 0}}
+            return 202, {"status": "running", "full": False}
+        if path == "/api/status":
+            return 200, {"sources": []}
         return 200, {"results": [{"source_id": "other", "path": "/wrong/fixture.txt"}]}
 
     with pytest.raises(smoke.SmokeError, match="search"):
@@ -109,6 +114,58 @@ def test_api_sequence_rejects_wrong_source_or_missing_fixture_hit():
             alive=lambda: True,
             deadline_seconds=0.01,
             sleep=lambda _: None,
+        )
+
+
+def test_api_sequence_waits_for_the_background_reindex_before_the_fixture_shows_up():
+    smoke = smoke_module()
+    searches = []
+
+    def request(method, path, payload=None, auth=None, timeout=10):
+        if path in ("/api/auth/setup", "/api/auth/login"):
+            return 200, {"access_token": "private"}
+        if path == "/api/sources":
+            return 201, {"id": "smoke-source", "root_path": "/smoke-fixture"}
+        if path.endswith("/reindex"):
+            return 202, {"status": "running", "full": False}
+        if path == "/api/status":
+            return 200, {"sources": [{"source_id": "smoke-source", "failed": 0, "last_reindex_error": None}]}
+        if payload["q"] != "uniquequery":
+            return 200, {"results": []}
+        searches.append(payload)
+        if len(searches) < 3:
+            return 200, {"results": []}
+        return 200, {"results": [{"source_id": "smoke-source", "path": "/smoke-fixture/fixture.txt"}]}
+
+    result = smoke.exercise_api(
+        request, "smoke-admin", "password123", "fixture.txt", "uniquequery",
+        alive=lambda: True, deadline_seconds=120, sleep=lambda _: None,
+    )
+    assert result["source_id"] == "smoke-source"
+    assert len(searches) == 3
+
+
+def test_api_sequence_stops_on_a_failed_background_reindex():
+    smoke = smoke_module()
+
+    def request(method, path, payload=None, auth=None, timeout=10):
+        if path in ("/api/auth/setup", "/api/auth/login"):
+            return 200, {"access_token": "private"}
+        if path == "/api/sources":
+            return 201, {"id": "smoke-source", "root_path": "/smoke-fixture"}
+        if path.endswith("/reindex"):
+            return 202, {"status": "running", "full": False}
+        if path == "/api/status":
+            return 200, {"sources": [{
+                "source_id": "smoke-source", "failed": 0,
+                "last_reindex_error": {"message": "Root path does not exist: /smoke-fixture", "at": "x"},
+            }]}
+        return 200, {"results": []}
+
+    with pytest.raises(smoke.SmokeError, match="Root path does not exist"):
+        smoke.exercise_api(
+            request, "smoke-admin", "password123", "fixture.txt", "uniquequery",
+            alive=lambda: True, deadline_seconds=120, sleep=lambda _: None,
         )
 
 
@@ -250,7 +307,9 @@ def test_api_sequence_rejects_search_that_ignores_query():
         if path == "/api/sources":
             return 201, {"id": "smoke-source", "root_path": "/smoke-fixture"}
         if path.endswith("/reindex"):
-            return 200, {"stats": {"successful": 1, "failed": 0}}
+            return 202, {"status": "running", "full": False}
+        if path == "/api/status":
+            return 200, {"sources": []}
         # Simulate a broken search implementation returning all documents for any query.
         return 200, {
             "results": [{"source_id": "smoke-source", "path": "/smoke-fixture/fixture.txt"}]

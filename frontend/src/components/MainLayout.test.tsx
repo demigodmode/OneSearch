@@ -14,6 +14,28 @@ vi.mock('@/contexts/useAuth', () => ({
   }),
 }))
 
+const { rebuildMock } = vi.hoisted(() => ({ rebuildMock: vi.fn() }))
+vi.mock('@/hooks/useApi', () => ({ useIndexRebuild: () => ({ data: rebuildMock() }) }))
+
+describe('MainLayout index rebuild banner', () => {
+  it('shows the rebuild banner below the header to members and admins', () => {
+    for (const r of ['admin', 'member'] as const) {
+      role = r
+      rebuildMock.mockReturnValue({ state: 'running', total_sources: 4, completed_sources: 1, waiting_sources: 0, started_at: null })
+      const { unmount } = render(<MemoryRouter><MainLayout /></MemoryRouter>)
+      expect(screen.getByRole('status')).toHaveTextContent('1 of 4 sources done')
+      unmount()
+    }
+  })
+
+  it('hides the banner when no rebuild is running', () => {
+    role = 'member'
+    rebuildMock.mockReturnValue({ state: 'idle', total_sources: 0, completed_sources: 0, waiting_sources: 0, started_at: null })
+    render(<MemoryRouter><MainLayout /></MemoryRouter>)
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+  })
+})
+
 describe('MainLayout settings link', () => {
   it('opens Account from the gear for admins', () => {
     role = 'admin'
