@@ -54,6 +54,12 @@ if [ "${ONESEARCH_MANAGED_MEILI:-false}" = "true" ]; then
         echo "MEILI_MASTER_KEY is required when ONESEARCH_MANAGED_MEILI=true" >&2
         exit 1
     fi
+    # supervisord.py always starts managed Meilisearch with MEILI_ENV=production,
+    # and that mode refuses keys shorter than 16 bytes. Say so here, clearly.
+    if [ "$(printf '%s' "$MEILI_MASTER_KEY" | wc -c)" -lt 16 ]; then
+        echo "MEILI_MASTER_KEY must be at least 16 bytes when ONESEARCH_MANAGED_MEILI=true" >&2
+        exit 1
+    fi
 
     echo "Managed Meilisearch enabled"
     mkdir -p /app/meili_data

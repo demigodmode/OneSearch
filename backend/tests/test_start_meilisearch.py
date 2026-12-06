@@ -28,10 +28,15 @@ FAKE_MEILISEARCH = """#!/bin/bash
 if [ "$1" = "--version" ]; then echo "meilisearch 1.59.0"; exit 0; fi
 db="$2"
 echo "run upgrade_db=${MEILI_UPGRADE_DB:-unset} threads=${MEILI_MAX_INDEXING_THREADS:-unset} memory=${MEILI_MAX_INDEXING_MEMORY:-unset}" >> "$FAKE_LOG"
+# Meilisearch checks the master key before it touches the database
+if [ "${MEILI_ENV:-}" = "production" ] && [ "${#MEILI_MASTER_KEY}" -lt 16 ]; then
+    echo "The master key must be at least 16 bytes in a production environment. The provided key is only ${#MEILI_MASTER_KEY} bytes." >&2
+    exit 1
+fi
 if [ -f "$db/VERSION" ] && [ "$(tr -d '[:space:]' < "$db/VERSION")" != "1.59.0" ]; then
     [ "${MEILI_UPGRADE_DB:-}" = "true" ] || { echo "database version is incompatible" >&2; exit 1; }
     attempt=$(wc -l < "$FAKE_LOG")
-    [ "$attempt" -le "${FAKE_UPGRADE_FAILS:-0}" ] && { echo "upgrade failed" >&2; exit 1; }
+    [ "$attempt" -le "${FAKE_UPGRADE_FAILS:-0}" ] && { echo "ERROR Error while upgrading the database: upgrade failed" >&2; exit 1; }
     [ "${FAKE_HANG:-no}" = "yes" ] && exec sleep 30
     echo "1.59.0" > "$db/VERSION"
     exit 0
@@ -150,16 +155,78 @@ def test_an_index_that_cannot_be_upgraded_is_discarded_and_meilisearch_starts_em
     assert "rebuild it from your sources" in result.stderr
 
 
-def test_a_discard_also_clears_an_index_in_the_data_ms_folder(meili):
+def test_a_discard_in_the_data_ms_folder_leaves_the_siblings_alone(meili):
     db, run, _, _ = meili
     (db / "data.ms").mkdir()
     (db / "data.ms" / "VERSION").write_text("1.12.8\n")
+    (db / "snapshots").mkdir()
+    (db / "snapshots" / "nightly.snapshot").write_text("backup")
 
     result, runs = run(FAKE_UPGRADE_FAILS="99")
 
     assert result.returncode == 0
-    assert not (db / "data.ms").exists()
+    assert not (db / "data.ms" / "indexes").exists()
+    assert (db / "snapshots" / "nightly.snapshot").read_text() == "backup"
+    # the engine starts in the same folder it was cleared in
+    assert (db / "data.ms" / "VERSION").read_text().strip() == ENGINE
+    assert not (db / "VERSION").exists()
+
+
+def test_a_failed_cleanup_does_not_start_meilisearch(meili):
+    if os.geteuid() == 0:
+        pytest.skip("root can delete files in read-only folders")
+    db, run, _, _ = meili
+    locked = db / "data.ms" / "locked"
+    locked.mkdir(parents=True)
+    (locked / "documents.mdb").write_text("index data")
+    (db / "data.ms" / "VERSION").write_text("1.12.8\n")
+    locked.chmod(0o500)
+    try:
+        result, runs = run(FAKE_UPGRADE_FAILS="99")
+    finally:
+        locked.chmod(0o700)
+
+    assert result.returncode != 0
+    assert len(runs) == 2  # the two upgrade attempts, no start after the failed cleanup
+    assert "Could not clear" in result.stderr
+
+
+def test_an_index_from_a_newer_version_is_never_discarded(meili):
+    db, run, _, _ = meili
+    (db / "VERSION").write_text("1.60.0\n")
+
+    # the failure message mentions the upgrade, so only the version check keeps the index
+    result, runs = run(FAKE_UPGRADE_FAILS="99")
+
+    assert result.returncode == 1
+    assert len(runs) == 1
+    assert (db / "indexes" / "documents.mdb").read_text() == "index data"
+    assert (db / "VERSION").read_text().strip() == "1.60.0"
+
+
+def test_versions_are_compared_as_numbers(meili):
+    # "1.9.0" sorts after "1.59.0" as text, so only a numeric comparison finds it older
+    db, run, _, _ = meili
+    (db / "VERSION").write_text("1.9.0\n")
+
+    result, runs = run(FAKE_UPGRADE_FAILS="99")
+
+    assert result.returncode == 0
+    assert not (db / "indexes").exists()
     assert (db / "VERSION").read_text().strip() == ENGINE
+
+
+def test_a_bad_master_key_leaves_an_old_index_alone(meili):
+    db, run, _, _ = meili
+    (db / "VERSION").write_text("1.12.8\n")
+
+    result, runs = run(MEILI_ENV="production", MEILI_MASTER_KEY="short")
+
+    assert result.returncode == 1
+    assert len(runs) == 1  # no retries, and nothing is discarded
+    assert "must be at least 16 bytes" in result.stderr
+    assert (db / "indexes" / "documents.mdb").read_text() == "index data"
+    assert (db / "VERSION").read_text().strip() == "1.12.8"
 
 
 def test_a_failure_that_is_not_about_the_index_version_keeps_the_index(meili):
