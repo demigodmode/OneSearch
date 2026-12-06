@@ -26,6 +26,7 @@ from app.models import (
 )
 from app.services.agent_auth import create_agent_token, hash_token
 from app.services.agent_jobs import AgentJobService, JobConflict, JobLeaseError
+from app.services.reindex_errors import reindex_errors
 from app.services.remote_ingest import RemoteIngestService
 
 
@@ -367,7 +368,7 @@ def test_on_agent_page_outcome_settles_exact_changed_paths_idempotently(paged_jo
         service.accept_page_outcome(agent.id, job.id, lease.lease_token, changed)
 
 
-def test_failed_and_skipped_outcomes_only_update_staging_rows(paged_job):
+def test_failed_outcomes_mark_the_file_failed_and_skipped_ones_leave_it(paged_job):
     db, agent, source, job, lease = paged_job
     service = RemoteIngestService(db, object())
     page = _page(
@@ -395,7 +396,7 @@ def test_failed_and_skipped_outcomes_only_update_staging_rows(paged_job):
             IndexedFile.source_id == source.id, IndexedFile.path == "changed.txt"
         )
     )
-    assert changed.status == "success" and changed.error_message is None
+    assert changed.status == "failed" and changed.error_message == "cannot read"
     assert (
         db.scalar(
             select(IndexedFile).where(
@@ -517,3 +518,56 @@ def test_manifest_page_api_authenticates_leases_and_sanitizes_conflicts(client, 
     settled = client.post(outcome_url, headers=headers, json=outcome.model_dump(mode="json"))
     assert settled.status_code == 200, settled.text
     assert settled.json()["settled_count"] == 1
+
+
+async def test_failed_file_in_full_rebuild_is_retried_and_leaves_an_error(paged_job):
+    db, agent, source, job, lease = paged_job
+    job.payload = json.dumps({**json.loads(job.payload), "full": True})
+    db.flush()
+    service = RemoteIngestService(db, object())
+    page = _page(
+        job,
+        [
+            _file("unchanged.txt", size=1, modified_at=10),
+            _file("changed.txt", size=2, modified_at=10),
+            _file("retry.txt", size=1, modified_at=10),
+            _file("not-present.txt", size=1, modified_at=1),
+        ],
+        final=True,
+    )
+    service.accept_manifest_page(agent.id, job.id, lease.lease_token, page)
+    service.accept_page_outcome(
+        agent.id,
+        job.id,
+        lease.lease_token,
+        _outcome(
+            page,
+            [
+                ScanPathOutcome(path="changed.txt", status="skipped"),
+                ScanPathOutcome(path="not-present.txt", status="skipped"),
+                ScanPathOutcome(path="retry.txt", status="skipped"),
+                ScanPathOutcome(path="unchanged.txt", status="failed", error="cannot read"),
+            ],
+        ),
+    )
+
+    await service.reconcile_completion(agent.id, job.id, lease.lease_token)
+    db.commit()
+
+    unchanged = db.scalar(
+        select(IndexedFile).where(
+            IndexedFile.source_id == source.id, IndexedFile.path == "unchanged.txt"
+        )
+    )
+    assert unchanged.status == "failed" and unchanged.error_message == "cannot read"
+    error = reindex_errors(db)[source.id]
+    assert error["message"] == "1 file failed during the full reindex"
+
+    retry_job = AgentJobService(db).enqueue_scan(source, full=False)
+    db.commit()
+    retry_lease = AgentJobService(db).claim_next(agent.id)
+    db.commit()
+    assert retry_lease.id == retry_job.id
+    retry_page = _page(retry_job, [_file("unchanged.txt", size=1, modified_at=10)], final=True)
+    ack = service.accept_manifest_page(agent.id, retry_job.id, retry_lease.lease_token, retry_page)
+    assert ack.changed_paths == ["unchanged.txt"]

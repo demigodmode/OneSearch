@@ -376,3 +376,36 @@ def test_v3_incremental_jobs_do_not_embed_known_file_inventory(remote_job):
     assert payload["protocol_version"] == 3
     assert "known_files" not in payload
     assert "max_scan_files" not in payload["limits"]
+
+
+@pytest.mark.asyncio
+async def test_failed_on_server_child_marks_its_file_failed(remote_job):
+    db, _lease, job = remote_job
+    source = db.get(Source, "s")
+    source.processing_mode = job.processing_mode = "on_server"
+    db.add(IndexedFile(source_id="s", path="old.txt", size_bytes=1, modified_at_ns=10, status="success"))
+    job.status, job.lease_token_hash, job.lease_expires_at = "running", None, None
+    db.add(
+        AgentScanPage(
+            job_id=job.id,
+            sequence=0,
+            checksum="0" * 64,
+            cursor="page:1",
+            scanned_count=1,
+            is_final=True,
+            entry_count=1,
+        )
+    )
+    db.flush()
+    (child,) = AgentJobService(db).enqueue_extract_files(
+        job,
+        [{"path": "old.txt", "size_bytes": 1, "modified_at": 10, "content_hash": None}],
+    )
+    child.status, child.error = "failed", "boom"
+    db.commit()
+
+    assert await RemoteIngestService(db, object()).settle_server_parent(job.id) == "failed"
+    db.commit()
+
+    row = db.scalar(select(IndexedFile).where(IndexedFile.source_id == "s", IndexedFile.path == "old.txt"))
+    assert row.status == "failed" and row.error_message == "boom"

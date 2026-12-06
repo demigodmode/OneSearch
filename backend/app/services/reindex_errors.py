@@ -51,8 +51,13 @@ def _drop_legacy_row(db: Session) -> None:
     db.execute(delete(AppSetting).where(AppSetting.key == LEGACY_KEY))
 
 
-def record_reindex_error(db: Session, source_id: str, error: BaseException) -> None:
-    """Remember why the last reindex of a source failed. Never raises."""
+def record_reindex_error(
+    db: Session, source_id: str, error: BaseException, *, commit: bool = True
+) -> None:
+    """Remember why the last reindex of a source failed. Never raises.
+
+    With commit=False the caller's transaction owns the write, like clear_reindex_error.
+    """
     message = str(error) or type(error).__name__
     value = json.dumps(
         {
@@ -67,9 +72,11 @@ def record_reindex_error(db: Session, source_id: str, error: BaseException) -> N
             .on_conflict_do_update(index_elements=["key"], set_={"value": value})
         )
         _drop_legacy_row(db)
-        db.commit()
+        if commit:
+            db.commit()
     except Exception:
-        db.rollback()
+        if commit:
+            db.rollback()
         logger.exception("Could not save the reindex error for source '%s'", source_id)
 
 
