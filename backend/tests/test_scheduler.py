@@ -358,6 +358,22 @@ class TestSchedulerService:
         mock_sched.remove_job.assert_called_once_with("index-rm-src")
         assert "rm-src" not in _indexing_locks
 
+    def test_remove_source_keeps_a_lock_that_is_still_held(self, svc):
+        mock_sched = Mock()
+        mock_sched.running = True
+        svc.scheduler = mock_sched
+        lock = threading.Lock()
+        with _locks_lock:
+            _indexing_locks["busy-src"] = lock
+        lock.acquire()
+        try:
+            svc.remove_source("busy-src")
+        finally:
+            lock.release()
+
+        # a fresh lock here would let a reindex start while the delete is still purging
+        assert _indexing_locks["busy-src"] is lock
+
     def test_remove_source_scheduler_not_running(self, svc):
         svc.scheduler = None
 

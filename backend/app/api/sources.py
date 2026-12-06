@@ -1067,6 +1067,15 @@ async def delete_source(
     stmt = select(func.count()).where(IndexedFile.source_id == source_id)
     indexed_files_count = db.execute(stmt).scalar() or 0
 
+    # A run still extracting would re-add documents after the purge, so refuse instead of waiting.
+    # Held until the row is gone, so a reindex can't start in between.
+    lock = get_source_lock(source_id)
+    if not lock.acquire(blocking=False):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Indexing in progress for source '{source_id}'. Try again when it finishes.",
+        )
+
     # Delete Meilisearch documents, previews, and the source row. Strict: raises if the
     # Meilisearch delete doesn't confirm, leaving the source intact so a retry can finish it.
     from ..services.source_cleanup import purge_source
@@ -1082,6 +1091,8 @@ async def delete_source(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Failed to remove source data; try again.",
         ) from error
+    finally:
+        lock.release()
 
     # source ids can be reused, so don't leave an old failure behind for the next one
     clear_reindex_error(db, source_id)
