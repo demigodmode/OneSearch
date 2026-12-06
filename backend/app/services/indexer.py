@@ -106,6 +106,17 @@ class IndexingService:
         self._pending_rows: dict[tuple[str, str], IndexedFile] = {}
 
     async def index_source(self, source_id: str, full: bool = False) -> IndexingStats:
+        """Run index_source. The session keeps its loaded rows across the batch commits."""
+        # Every commit would expire the rows loaded for this run, and each would then reload
+        # on its next read. This session is the only writer for them during the run.
+        previous = self.db.expire_on_commit
+        self.db.expire_on_commit = False
+        try:
+            return await self._index_source(source_id, full)
+        finally:
+            self.db.expire_on_commit = previous
+
+    async def _index_source(self, source_id: str, full: bool = False) -> IndexingStats:
         """
         Index or reindex a source
 
@@ -725,11 +736,18 @@ class IndexingService:
             raise ValueError(f"Source not found: {source_id}")
 
         # Get indexed files stats via SQL aggregation
+        # imported here: scheduler imports this module at load time
+        from .scheduler import source_lock_held
+
+        # Batches in flight are unconfirmed until the run settles them, so a source that is
+        # still indexing doesn't count them as failed.
+        failed_statuses = ("failed",) if source_lock_held(source_id) else ("failed", "unconfirmed")
+
         stats_stmt = select(
             func.count().label("total"),
             func.sum(case((IndexedFile.status == "success", 1), else_=0)).label("successful"),
             func.sum(
-                case((IndexedFile.status.in_(("failed", "unconfirmed")), 1), else_=0)
+                case((IndexedFile.status.in_(failed_statuses), 1), else_=0)
             ).label("failed"),
             func.sum(case((IndexedFile.status == "skipped", 1), else_=0)).label("skipped"),
             func.max(IndexedFile.indexed_at).label("last_indexed"),
@@ -747,7 +765,7 @@ class IndexingService:
             select(IndexedFile.path, IndexedFile.error_message)
             .where(
                 IndexedFile.source_id == source_id,
-                IndexedFile.status.in_(("failed", "unconfirmed")),
+                IndexedFile.status.in_(failed_statuses),
             )
             .limit(50)
         )
