@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 # Batches submitted but not yet confirmed. Lets Meilisearch batch the adds instead of
 # waiting on each one, and keeps memory bounded to this many batches.
 INDEX_WINDOW = 20
+DELETE_BATCH_SIZE = 100
 
 
 @dataclass
@@ -646,27 +647,40 @@ class IndexingService:
         """
         Handle files that were indexed but no longer exist
 
+        Removed files are deleted from Meilisearch in confirmed batches. A row is only dropped
+        once its batch is confirmed. If the delete fails or its outcome is unknown, the row stays
+        as unconfirmed, so the next scan sees the path as removed and tries again.
+
         Args:
             source_id: Source ID
             current_files: Set of currently scanned file paths
             indexed_files_map: Map of previously indexed files
 
         Returns:
-            Number of deleted files handled
+            Number of deleted files confirmed in this run
         """
+        removed = [
+            (path, row) for path, row in indexed_files_map.items() if path not in current_files
+        ]
         deleted_count = 0
 
-        for indexed_path, indexed_file in indexed_files_map.items():
-            if indexed_path not in current_files:
-                # File was deleted
-                logger.info(f"File deleted: {indexed_path}")
+        for start in range(0, len(removed), DELETE_BATCH_SIZE):
+            batch = removed[start : start + DELETE_BATCH_SIZE]
+            for path, _ in batch:
+                logger.info(f"File deleted: {path}")
+            doc_ids = [document_id_for_path(source_id, path) for path, _ in batch]
+            try:
+                await self.search_service.delete_documents_confirmed(doc_ids)
+            except Exception as e:
+                logger.warning(f"Could not confirm delete of {len(batch)} removed files: {e}")
+                for _, row in batch:
+                    row.status = "unconfirmed"
+                    row.error_message = f"delete not confirmed: {e}"
+                continue
 
-                await self.search_service.delete_document(document_id_for_path(source_id, indexed_path))
-
-                # Remove from database
-                self.db.delete(indexed_file)
-
-                deleted_count += 1
+            for _, row in batch:
+                self.db.delete(row)
+            deleted_count += len(batch)
 
         return deleted_count
 

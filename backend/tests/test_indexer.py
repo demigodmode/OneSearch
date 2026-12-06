@@ -531,7 +531,7 @@ class TestIndexingService:
         assert stats.total_scanned == 1
         assert stats.failed == 0
         assert stats.deleted_files == 1
-        mock_search_service.delete_document.assert_awaited_once()
+        mock_search_service.delete_documents_confirmed.assert_awaited_once()
         remaining = db_session.query(IndexedFile).filter_by(
             source_id="live_source",
             path=disappearing_path,
@@ -1088,15 +1088,53 @@ class TestUnknownBatchOutcome:
         # the next scan knows gone.txt's path, so it deletes it, and sends the unconfirmed file again
         mock_search_service.delete_documents_by_filter_confirmed.side_effect = None
         mock_search_service.index_documents.reset_mock()
-        mock_search_service.delete_document.reset_mock()
+        mock_search_service.delete_documents_confirmed.reset_mock()
         await IndexingService(db_session, mock_search_service).index_source("reset_fail")
 
-        mock_search_service.delete_document.assert_awaited_once_with(document_id_for_path("reset_fail", gone_file))
+        mock_search_service.delete_documents_confirmed.assert_awaited_once_with([document_id_for_path("reset_fail", gone_file)])
         resent = [d.path for c in mock_search_service.index_documents.await_args_list for d in c.args[0]]
         assert kept_file in resent
         assert db_session.query(IndexedFile).filter_by(source_id="reset_fail", path=gone_file).count() == 0
         statuses = {r.path: r.status for r in db_session.query(IndexedFile).filter_by(source_id="reset_fail")}
         assert set(statuses.values()) == {"success"}
+
+    @pytest.mark.asyncio
+    @patch('app.services.indexer.FileScanner')
+    async def test_removed_file_row_is_kept_until_its_delete_is_confirmed(
+        self, mock_scanner_class, db_session, mock_search_service, test_directory
+    ):
+        kept_file = str(test_directory / "file1.txt")
+        gone_file = str(test_directory / "gone.txt")
+        self._scanner(mock_scanner_class, [kept_file, str(test_directory / "file2.txt")])
+        self._add_source(db_session, "del_confirm", test_directory)
+        for path in (kept_file, gone_file):
+            db_session.add(IndexedFile(
+                source_id="del_confirm", path=path, size_bytes=1,
+                modified_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                indexed_at=datetime.now(timezone.utc).replace(tzinfo=None), status="success",
+            ))
+        db_session.commit()
+
+        # first scan: the reset fails, so every row is left unconfirmed
+        mock_search_service.delete_documents_by_filter_confirmed.side_effect = RuntimeError("reset failed")
+        with pytest.raises(RuntimeError):
+            await IndexingService(db_session, mock_search_service).index_source("del_confirm", full=True)
+        mock_search_service.delete_documents_by_filter_confirmed.side_effect = None
+
+        # second scan: the removed file's delete task fails, so its row has to stay
+        mock_search_service.delete_documents_confirmed.side_effect = RuntimeError("Meilisearch delete task failed")
+        await IndexingService(db_session, mock_search_service).index_source("del_confirm")
+        gone_row = db_session.query(IndexedFile).filter_by(source_id="del_confirm", path=gone_file).one()
+        assert gone_row.status == "unconfirmed"
+        assert mock_search_service.delete_documents_confirmed.await_count == 1
+
+        # third scan: the delete is sent again and this time it succeeds, so the row goes away
+        mock_search_service.delete_documents_confirmed.side_effect = None
+        mock_search_service.delete_documents_confirmed.reset_mock()
+        await IndexingService(db_session, mock_search_service).index_source("del_confirm")
+        mock_search_service.delete_documents_confirmed.assert_awaited_once_with([document_id_for_path("del_confirm", gone_file)])
+        assert db_session.query(IndexedFile).filter_by(source_id="del_confirm", path=gone_file).count() == 0
+        assert {r.status for r in db_session.query(IndexedFile).filter_by(source_id="del_confirm")} == {"success"}
 
     @pytest.mark.asyncio
     async def test_retry_that_times_out_is_unconfirmed_and_deletes_nothing(
