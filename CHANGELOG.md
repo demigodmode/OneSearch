@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Full reindex on a big local source kept the dialog spinning and then showed "Could not start the full reindex" after a minute, even though the reindex was still running. (#348)
   Reindexing now carries on in the background, and if it fails, the Status page says why on that source until the next reindex works. Scheduled scans and the automatic index rebuild report failures there too.
+- Files only count as indexed once Meilisearch confirms it took them. Before, a batch the engine rejected still showed as indexed, and the next scan skipped those files.
+- Deleting a source while it's being indexed is refused with a message to try again when it's done. Before, the delete could race the reindex and leave some of the source's files in search.
+- `onesearch status <source>` shows when a reindex is running and why the last one failed.
+- A Meilisearch master key shorter than 16 characters now stops OneSearch at startup with a clear message, instead of Meilisearch failing to start.
 
 ### Upgrade notes
 
