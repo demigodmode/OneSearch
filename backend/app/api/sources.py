@@ -1241,6 +1241,13 @@ async def clear_stale_failed_files(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=f"Source '{source_id}' not found"
         )
+    # Agent paths are relative and the server can't see the agent's disk, so the local scan
+    # would call present files missing. Only a full reindex on the agent cleans those up.
+    if source.location_type == "agent":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cleanup runs on the agent for this source. Run a full reindex instead.",
+        )
 
     lock = get_source_lock(source_id)
     if not lock.acquire(blocking=False):

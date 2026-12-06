@@ -1,7 +1,7 @@
 // Copyright (C) 2026 demigodmode
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { describe, expect, it, vi } from 'vitest'
 import StatusPage from './StatusPage'
@@ -181,5 +181,24 @@ describe('StatusPage indexing badge', () => {
     mockSources = [{ ...base, source_id: 'docs', indexing: false }]
     renderStatus()
     expect(screen.queryByText('Indexing')).not.toBeInTheDocument()
+  })
+})
+
+describe('StatusPage failed files clean action', () => {
+  const failedFile = [{ path: 'notes.txt', error: 'boom' }]
+
+  it('offers Clean for a local source with failed files', () => {
+    mockSources = [{ ...base, source_id: 'docs', location_type: 'local', failed: 1, failed_files: failedFile }]
+    renderStatus()
+    fireEvent.click(screen.getByText('Docs'))
+    expect(screen.getByRole('button', { name: 'Clean' })).toBeInTheDocument()
+  })
+
+  it('hides Clean for an agent source and points to a full reindex', () => {
+    mockSources = [{ ...base, source_id: 'docs', location_type: 'agent', failed: 1, failed_files: failedFile }]
+    renderStatus()
+    fireEvent.click(screen.getByText('Docs'))
+    expect(screen.queryByRole('button', { name: 'Clean' })).not.toBeInTheDocument()
+    expect(screen.getByText('Run a full reindex to clean these up')).toBeInTheDocument()
   })
 })

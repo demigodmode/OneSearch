@@ -295,6 +295,7 @@ export interface SourceStatus {
   next_scan_at?: string | null
   indexing?: boolean // a local scan or reindex is running for this source right now
   last_reindex_error?: { message: string; at: string } | null // cleared by the next reindex that works
+  location_type?: 'local' | 'agent'
   failed_files: FailedFile[]
 }
 
