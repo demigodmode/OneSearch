@@ -48,7 +48,7 @@ logger = logging.getLogger(__name__)
 
 LEGACY_MODE_NOTICE = (
     "Legacy mode (ONESEARCH_MANAGED_MEILI is not true) is deprecated and will be removed in "
-    "OneSearch 2.0.0. To move to managed Meilisearch, see "
+    "a future version. To move to managed Meilisearch, see "
     "https://onesearch.readthedocs.io/en/latest/getting-started/migrate-to-managed-meilisearch/"
 )
 

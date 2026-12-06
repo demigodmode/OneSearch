@@ -37,7 +37,7 @@ def test_legacy_startup_logs_deprecation_warning(monkeypatch, caplog):
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
     assert "deprecated" in warnings[0].getMessage()
-    assert "2.0.0" in warnings[0].getMessage()
+    assert "future version" in warnings[0].getMessage()
     assert "https://onesearch.readthedocs.io/en/latest/getting-started/migrate-to-managed-meilisearch/" in warnings[0].getMessage()
 
 

@@ -77,7 +77,7 @@ describe('StatusPage legacy mode note', () => {
     mockLegacyMode = true
     renderStatus()
     expect(screen.getByText(/legacy mode is deprecated/i)).toBeInTheDocument()
-    expect(screen.getByText(/2\.0\.0/)).toBeInTheDocument()
+    expect(screen.getByText(/removed in a future version/i)).toBeInTheDocument()
     expect(screen.getByRole('link', { name: /migration guide/i })).toHaveAttribute(
       'href',
       'https://onesearch.readthedocs.io/en/latest/getting-started/migrate-to-managed-meilisearch/',

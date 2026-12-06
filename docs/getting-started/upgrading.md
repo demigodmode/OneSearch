@@ -94,7 +94,7 @@ docker volume rm <that volume>
 
 Only the index volume goes. Your data volume (sources, users, settings) stays.
 
-If you run the two-container setup (`docker-compose.legacy.yml`), note that legacy mode is deprecated. It still works in 1.9.0, with your current Meilisearch. It will be removed in 2.0.0, so plan the move with [Migrating to managed Meilisearch](migrate-to-managed-meilisearch.md). Admins see a note about this on the Status page. The 1.9.0 legacy compose file moves Meilisearch to v1.59 and converts its index on first start too. That only happens if you replace your compose file with the new one, and it's optional for now.
+If you run the two-container setup (`docker-compose.legacy.yml`), note that legacy mode is deprecated. It still works in 1.9.0, with your current Meilisearch. It will be removed in a future version, so plan the move with [Migrating to managed Meilisearch](migrate-to-managed-meilisearch.md). Admins see a note about this on the Status page. The 1.9.0 legacy compose file moves Meilisearch to v1.59 and converts its index on first start too. That only happens if you replace your compose file with the new one, and it's optional for now.
 
 **Going back, two-container setup.** If you already switched to the 1.9.0 legacy compose file, its Meilisearch has converted the index to v1.59. Going back to 1.8.x means going back to Meilisearch v1.12 as well. Keep your own compose file and change only the image pins:
 
@@ -159,7 +159,7 @@ New installs use a single OneSearch container with managed Meilisearch. Existing
 
 If you want to migrate, back up your compose/env files, keep the OneSearch data volume mounted at `/app/data`, add the managed index volume at `/app/meili_data`, and run a full reindex for each source after startup.
 
-If you want to stay on the two-container setup, use `docker-compose.legacy.yml`. That mode is deprecated as of 1.9.0 and will be removed in 2.0.0. Until then it's still supported for existing installs and advanced deployments, but you manage Meilisearch version compatibility yourself.
+If you want to stay on the two-container setup, use `docker-compose.legacy.yml`. That mode is deprecated as of 1.9.0 and will be removed in a future version. Until then it's still supported for existing installs and advanced deployments, but you manage Meilisearch version compatibility yourself.
 
 The search index is derived from your configured sources, so it can be rebuilt if needed. The source files and OneSearch database are the important data to preserve. For the step-by-step flow, see [Migrating to managed Meilisearch](migrate-to-managed-meilisearch.md).
 

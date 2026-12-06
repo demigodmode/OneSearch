@@ -141,7 +141,7 @@ settings = Settings()
 
 
 def legacy_meili_mode() -> bool:
-    """True when OneSearch isn't running its own Meilisearch. Deprecated, removed in 2.0.0.
+    """True when OneSearch isn't running its own Meilisearch. Deprecated, to be removed in a future version.
 
     Reads the same variable the container's entrypoint and supervisord config check.
     """

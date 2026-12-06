@@ -273,7 +273,7 @@ export default function StatusPage() {
       {statusData?.legacy_mode && (
         <Alert role="note" className="mb-8">
           <AlertDescription>
-            Legacy mode is deprecated and will be removed in OneSearch 2.0.0. Moving to managed
+            Legacy mode is deprecated and will be removed in a future version. Moving to managed
             Meilisearch takes a few steps, see the{' '}
             <a href={MIGRATION_GUIDE_URL} target="_blank" rel="noopener noreferrer" className="underline">
               migration guide
