@@ -22,7 +22,7 @@ from app.services.index_rebuild import (
     rebuild_status,
     start_index_rebuild_if_enabled,
 )
-from app.services.reindex_errors import reindex_errors
+from app.services.reindex_errors import record_reindex_error, reindex_errors
 from app.services.scheduler import source_lock_held
 
 
@@ -653,6 +653,61 @@ def test_a_revoked_agent_drops_its_source_from_waiting(engine, db):
 
     assert fresh_status(engine) == index_rebuild.IDLE
     assert job_status(engine, queued[0]) == "cancelled"
+    session = sessionmaker(bind=engine)()
+    try:
+        assert "revoked" in reindex_errors(session)["photos"]["message"]
+    finally:
+        session.close()
+
+
+def test_a_disabled_agent_keeps_its_source_waiting_until_it_is_approved_again(engine, db):
+    add_agent(db, "agent-1", status="offline")
+    add_remote_source(db, "photos", "agent-1")
+    enable_remote_agents(db)
+    seen, queued = [], []
+
+    def pause():
+        seen.append(fresh_status(engine)["waiting_sources"])
+        if len(seen) == 1:
+            queued.append(pending_job(db, "photos").id)
+            db.get(Agent, "agent-1").status = "disabled"
+            db.commit()
+        elif len(seen) == 2:
+            assert pending_job(db, "photos") is None
+            assert job_status(engine, queued[0]) == "cancelled"
+            # approval puts a disabled agent back to offline
+            db.get(Agent, "agent-1").status = "offline"
+            db.commit()
+        else:
+            assert pending_job(db, "photos") is not None
+            finish_job(engine, "photos")
+
+    assert ScriptedService(engine, FakeSearch(documents=0), pause).run_if_needed() is True
+
+    assert seen == [1, 1, 1]
+    assert fresh_status(engine) == index_rebuild.IDLE
+
+
+def test_a_completed_full_reindex_keeps_the_error_its_scan_recorded(engine, db):
+    add_agent(db, "agent-1", status="offline")
+    add_remote_source(db, "photos", "agent-1")
+    enable_remote_agents(db)
+
+    def pause():
+        session = sessionmaker(bind=engine)()
+        try:
+            record_reindex_error(session, "photos", RuntimeError("1 file failed during the full reindex"))
+        finally:
+            session.close()
+        finish_job(engine, "photos")
+
+    assert ScriptedService(engine, FakeSearch(documents=0), pause).run_if_needed() is True
+
+    session = sessionmaker(bind=engine)()
+    try:
+        assert reindex_errors(session)["photos"]["message"] == "1 file failed during the full reindex"
+    finally:
+        session.close()
 
 
 def test_a_deleted_source_drops_out_of_waiting(engine, db):

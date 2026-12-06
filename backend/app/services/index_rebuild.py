@@ -381,22 +381,30 @@ class IndexRebuildService:
             self._cancel_pending_job(db, entry["job_id"])
             return None
         agent = db.get(Agent, source.agent_id)
-        if agent is None or agent.status in ("revoked", "disabled"):
+        job = db.get(AgentJob, entry["job_id"]) if entry["job_id"] is not None else None
+        if agent is None or agent.status == "revoked":
+            # terminal: the source stays unrebuilt, so the admin needs to see why
             self._cancel_pending_job(db, entry["job_id"])
-            logger.warning("Dropping source '%s' from the rebuild, its agent is no longer active", source.id)
+            record_reindex_error(db, source.id, RuntimeError("The agent was revoked before its full reindex finished"))
+            logger.warning("Dropping source '%s' from the rebuild, its agent was revoked", source.id)
             return None
+        if agent.status == "disabled" and (job is None or job.status not in TERMINAL_JOB_STATUSES):
+            # disabling is reversible, so the source keeps waiting. A job still queued for the agent
+            # would just sit there; cancel it and queue again when the agent is approved.
+            if job is not None and job.status == "pending":
+                self._cancel_pending_job(db, job.id)
+                entry["job_id"] = None
+            return entry
 
         if entry["job_id"] is not None:
-            job = db.get(AgentJob, entry["job_id"])
             if job is None:
                 return None
             if job.status not in TERMINAL_JOB_STATUSES:
                 return entry
             if _job_is_full(job) and job.id not in state["existing_jobs"]:
-                # the full reindex the rebuild asked for is over, good or bad
-                if job.status == "completed":
-                    clear_reindex_error(db, source.id)
-                else:
+                # the full reindex the rebuild asked for is over. A completed scan has already
+                # cleared the error, or recorded the files that failed inside it.
+                if job.status != "completed":
                     record_reindex_error(db, source.id, RuntimeError(_job_failure_message(job)))
                 return None
             # Either coalesced into a non-full scan that has now finished, or a job that was
