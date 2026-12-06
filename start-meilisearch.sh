@@ -76,13 +76,13 @@ trap forward_stop TERM INT
 # in $CAPTURE for upgrade_failed.
 copy_stderr() {
     local line kept=0
-    while IFS= read -r line || [ -n "$line" ]; do
+    while [ "$kept" -lt "$CAPTURE_BYTES" ] && { IFS= read -r line || [ -n "$line" ]; }; do
         printf '%s\n' "$line" >&2
-        if [ "$kept" -lt "$CAPTURE_BYTES" ]; then
-            printf '%s\n' "$line" >> "$CAPTURE"
-            kept=$((kept + ${#line} + 1))
-        fi
+        printf '%s\n' "$line" >> "$CAPTURE"
+        kept=$((kept + ${#line} + 1))
     done
+    # past the cap, hand the rest to cat: bash read goes byte by byte on a pipe
+    exec cat >&2
 }
 
 # Waits until the process is really gone. A trapped signal can end a plain wait early.
