@@ -28,7 +28,7 @@ from .agent_jobs import AgentJobService
 from .app_settings import AppSettingsService
 from .reindex_errors import clear_reindex_error, record_reindex_error
 from .scan_dispatcher import AgentUnavailableError, RemoteAgentsDisabledError, ScanDispatcher
-from .scheduler import get_source_lock
+from .scheduler import get_source_lock, put_source_lock
 
 logger = logging.getLogger(__name__)
 
@@ -345,6 +345,7 @@ class IndexRebuildService:
             record_reindex_error(db, source_id, error)
         finally:
             lock.release()
+            put_source_lock(source_id)
         return None
 
     def _queue_remote(self, db: Session, source_id: str, agent_id: str | None) -> dict[str, Any] | None:
