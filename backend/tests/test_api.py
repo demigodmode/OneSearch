@@ -821,7 +821,7 @@ class TestCleanFailedFilesEndpoint:
         failed_id = failed.id
 
         delete_document = AsyncMock(return_value={})
-        monkeypatch.setattr("app.api.sources.meili_service.delete_document_confirmed", delete_document)
+        monkeypatch.setattr("app.api.sources.meili_service.delete_documents_confirmed", delete_document)
 
         response = client.post(f"/api/sources/{sample_source.id}/clear-stale")
 
@@ -844,7 +844,7 @@ class TestCleanFailedFilesEndpoint:
         failed_id = failed.id
 
         delete_document = AsyncMock(side_effect=RuntimeError("engine unreachable"))
-        monkeypatch.setattr("app.api.sources.meili_service.delete_document_confirmed", delete_document)
+        monkeypatch.setattr("app.api.sources.meili_service.delete_documents_confirmed", delete_document)
 
         response = client.post(f"/api/sources/{sample_source.id}/clear-stale")
 
@@ -853,6 +853,39 @@ class TestCleanFailedFilesEndpoint:
         kept = db_session.get(IndexedFile, failed_id)
         assert kept is not None
         assert kept.status == "unconfirmed"
+
+    def test_clean_failed_files_deletes_missing_files_in_batches(self, client, sample_source, db_session, monkeypatch):
+        rows = [
+            IndexedFile(
+                source_id=sample_source.id,
+                path=str(Path(sample_source.root_path) / f"gone-{i}.txt"),
+                size_bytes=1,
+                modified_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                status="unconfirmed",
+                error_message="old error",
+            )
+            for i in range(150)
+        ]
+        db_session.add_all(rows)
+        db_session.commit()
+
+        # first batch confirms, second batch fails and its rows must stay
+        calls = []
+
+        async def delete_documents(doc_ids):
+            calls.append(list(doc_ids))
+            if len(calls) == 2:
+                raise RuntimeError("engine busy")
+
+        monkeypatch.setattr("app.api.sources.meili_service.delete_documents_confirmed", delete_documents)
+
+        response = client.post(f"/api/sources/{sample_source.id}/clear-stale")
+
+        assert response.status_code == 200
+        assert [len(c) for c in calls] == [100, 50]
+        assert response.json() == {"cleared": 100, "reindexed": 0, "still_failed": 50, "skipped": 0}
+        left = db_session.query(IndexedFile).filter_by(source_id=sample_source.id).count()
+        assert left == 50
 
     def test_clean_failed_files_reindexes_existing_file(self, client, sample_source, db_session, monkeypatch):
         path = Path(sample_source.root_path) / "retry.txt"
@@ -898,7 +931,7 @@ class TestCleanFailedFilesEndpoint:
 
         delete_document = AsyncMock(return_value={})
         index_documents = AsyncMock(return_value={})
-        monkeypatch.setattr("app.api.sources.meili_service.delete_document_confirmed", delete_document)
+        monkeypatch.setattr("app.api.sources.meili_service.delete_documents_confirmed", delete_document)
         monkeypatch.setattr("app.api.sources.meili_service.index_documents", index_documents)
 
         response = client.post(f"/api/sources/{sample_source.id}/clear-stale")
@@ -929,7 +962,7 @@ class TestCleanFailedFilesEndpoint:
 
         delete_document = AsyncMock(return_value={})
         index_documents = AsyncMock(return_value={})
-        monkeypatch.setattr("app.api.sources.meili_service.delete_document_confirmed", delete_document)
+        monkeypatch.setattr("app.api.sources.meili_service.delete_documents_confirmed", delete_document)
         monkeypatch.setattr("app.api.sources.meili_service.index_documents", index_documents)
 
         response = client.post(f"/api/sources/{sample_source.id}/clear-stale")
