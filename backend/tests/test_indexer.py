@@ -4,22 +4,23 @@
 """
 Tests for indexing service
 """
-import hashlib
-import pytest
 import asyncio
+import hashlib
+import json
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from datetime import datetime, timezone
-from unittest.mock import Mock, AsyncMock, patch
-import json
+from unittest.mock import AsyncMock, Mock, patch
 
+import pytest
 from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 
-from app.models import AppSetting, Base, Source, IndexedFile
-from app.services.indexer import IndexingService, IndexingStats
 from app.extractors import ImageExtractor
+from app.models import AppSetting, Base, IndexedFile, Source
 from app.schemas import Document
+from app.services.indexer import IndexingService, IndexingStats, document_id_for_path
+from app.services.search import IndexTaskFailedError
 
 
 @pytest.fixture
@@ -842,14 +843,15 @@ class TestConfirmedBatches:
             await IndexingService(db_session, mock_search_service).index_source("reset_src", full=True)
 
         mock_search_service.index_documents.assert_not_awaited()
-        assert db_session.query(IndexedFile).filter_by(source_id="reset_src").count() == 1
+        # rows are cleared before the engine delete, so a failed reset can't leave them claiming indexed files
+        assert db_session.query(IndexedFile).filter_by(source_id="reset_src").count() == 0
 
     @pytest.mark.asyncio
     @patch('app.services.indexer.FileScanner')
     async def test_batch_the_engine_fails_later_marks_its_files_failed(
         self, mock_scanner_class, db_session, mock_search_service, test_directory
     ):
-        mock_search_service.wait_for_index_task.side_effect = RuntimeError(
+        mock_search_service.wait_for_index_task.side_effect = IndexTaskFailedError(
             "Meilisearch indexing task failed: document is too big"
         )
         mock_scanner = Mock()
@@ -947,20 +949,237 @@ class TestRollingWindow:
             ))
             db_session.commit()
             self._service_with_uids(mock_search_service)
+            submitted = []
+            inner_submit = mock_search_service.index_documents.side_effect
+
+            def record(docs):
+                submitted.append(docs[0].path)
+                return inner_submit(docs)
+
+            mock_search_service.index_documents.side_effect = record
 
             async def wait(uid, timeout_ms=30000):
                 if uid == 2:
-                    raise RuntimeError("Meilisearch indexing task failed: disk full")
+                    raise IndexTaskFailedError("Meilisearch indexing task failed: disk full")
 
             mock_search_service.wait_for_index_task.side_effect = wait
 
             stats = await IndexingService(db_session, mock_search_service).index_source("mid_src")
 
+            # the second submitted batch is the one that fails (files come from a set, so order varies)
+            failed_path = submitted[1]
             assert stats.successful == 2
             assert stats.failed == 1
-            statuses = {Path(f.path).name: f.status for f in db_session.query(IndexedFile).filter_by(source_id="mid_src")}
-            assert statuses == {"a.txt": "success", "b.txt": "failed", "c.txt": "success"}
+            statuses = {f.path: f.status for f in db_session.query(IndexedFile).filter_by(source_id="mid_src")}
+            assert statuses[failed_path] == "failed"
+            assert sorted(statuses.values()) == ["failed", "success", "success"]
             failed_error = db_session.query(IndexedFile).filter_by(source_id="mid_src", status="failed").one().error_message
             assert "disk full" in failed_error
             removed = mock_search_service.delete_documents_confirmed.await_args.args[0]
-            assert len(removed) == 1 and removed[0].startswith("mid_src--")
+            assert removed == [document_id_for_path("mid_src", failed_path)]
+
+
+class TestUnknownBatchOutcome:
+    """A timeout or dropped connection doesn't say whether the engine applied the batch"""
+
+    @staticmethod
+    def _add_source(db, source_id, root):
+        db.add(Source(
+            id=source_id, name=source_id, root_path=str(root),
+            include_patterns=json.dumps(["**/*.txt"]), exclude_patterns=json.dumps([]),
+        ))
+        db.commit()
+
+    @staticmethod
+    def _scanner(mock_scanner_class, files):
+        mock_scanner = Mock()
+        mock_scanner.scan.return_value = files
+        mock_scanner_class.return_value = mock_scanner
+
+    @pytest.mark.asyncio
+    @patch('app.services.indexer.FileScanner')
+    async def test_timed_out_batch_is_not_deleted_and_is_sent_again(
+        self, mock_scanner_class, db_session, mock_search_service, monkeypatch
+    ):
+        from app.config import settings
+        monkeypatch.setattr(settings, "meilisearch_batch_size", 1)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = [str(root / "a.txt"), str(root / "b.txt")]
+            for f in files:
+                Path(f).write_text(f"text of {f}")
+            self._scanner(mock_scanner_class, files)
+            self._add_source(db_session, "timeout_src", root)
+            first_batch = []
+
+            def record_first(docs):
+                first_batch.append(docs[0].path)
+                return {"task_uid": len(first_batch)}
+
+            mock_search_service.index_documents.side_effect = record_first
+
+            async def wait(uid, timeout_ms=30000):
+                if uid == 1:
+                    raise TimeoutError("waited too long")
+
+            mock_search_service.wait_for_index_task.side_effect = wait
+            await IndexingService(db_session, mock_search_service).index_source("timeout_src")
+
+            # the batch may still be applied later, so nothing may be deleted for it
+            mock_search_service.delete_documents_confirmed.assert_not_awaited()
+            timed_out = first_batch[0]
+            statuses = {r.path: r.status for r in db_session.query(IndexedFile).filter_by(source_id="timeout_src")}
+            assert statuses[timed_out] == "unconfirmed"
+            assert sorted(statuses.values()) == ["success", "unconfirmed"]
+
+            # next scan sends the unconfirmed file again, even though its size and mtime match
+            mock_search_service.index_documents.side_effect = None
+            mock_search_service.index_documents.reset_mock()
+            mock_search_service.wait_for_index_task.side_effect = None
+            mock_search_service.index_documents.return_value = {"task_uid": 500}
+            stats = await IndexingService(db_session, mock_search_service).index_source("timeout_src")
+
+            assert stats.successful == 1
+            resent = [c.args[0][0].path for c in mock_search_service.index_documents.await_args_list]
+            assert resent == [timed_out]
+            statuses = {r.path: r.status for r in db_session.query(IndexedFile).filter_by(source_id="timeout_src")}
+            assert set(statuses.values()) == {"success"}
+
+    @pytest.mark.asyncio
+    @patch('app.services.indexer.FileScanner')
+    async def test_reset_that_times_out_leaves_no_rows_claiming_indexed(
+        self, mock_scanner_class, db_session, mock_search_service, test_directory
+    ):
+        files = [str(test_directory / "file1.txt"), str(test_directory / "file2.txt")]
+        self._scanner(mock_scanner_class, files)
+        self._add_source(db_session, "reset_timeout", test_directory)
+        db_session.add(IndexedFile(
+            source_id="reset_timeout", path=files[0], size_bytes=1,
+            modified_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            indexed_at=datetime.now(timezone.utc).replace(tzinfo=None), status="success",
+        ))
+        db_session.commit()
+        rows_when_delete_ran = []
+
+        async def reset_times_out(filter_str, timeout_ms=30000):
+            # the rows must already be committed when the engine delete is sent
+            rows_when_delete_ran.append(
+                Session(bind=db_session.get_bind()).query(IndexedFile).filter_by(source_id="reset_timeout").count()
+            )
+            raise TimeoutError("reset did not finish")
+
+        mock_search_service.delete_documents_by_filter_confirmed.side_effect = reset_times_out
+
+        with pytest.raises(TimeoutError):
+            await IndexingService(db_session, mock_search_service).index_source("reset_timeout", full=True)
+
+        assert rows_when_delete_ran == [0]
+        assert db_session.query(IndexedFile).filter_by(source_id="reset_timeout").count() == 0
+
+        # the delete lands later, and the next scan indexes everything again
+        mock_search_service.delete_documents_by_filter_confirmed.side_effect = None
+        mock_search_service.index_documents.reset_mock()
+        stats = await IndexingService(db_session, mock_search_service).index_source("reset_timeout")
+
+        assert stats.new_files == 2
+        submitted = sum(len(c.args[0]) for c in mock_search_service.index_documents.await_args_list)
+        assert submitted == 2
+
+
+class TestMetadataRowsWithoutAutoflush:
+    """Manual reindex and rebuild sessions run with autoflush off"""
+
+    @pytest.fixture
+    def unflushed_session(self):
+        engine = create_engine("sqlite:///:memory:")
+        Base.metadata.create_all(engine)
+        session = sessionmaker(bind=engine, autoflush=False)()
+        yield session
+        session.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", [
+        IndexTaskFailedError("Meilisearch indexing task failed: disk full"),
+        TimeoutError("waited too long"),
+    ])
+    @patch('app.services.indexer.FileScanner')
+    async def test_failed_batch_leaves_one_row_per_file(
+        self, mock_scanner_class, error, unflushed_session, mock_search_service, test_directory
+    ):
+        mock_scanner = Mock()
+        mock_scanner.scan.return_value = [str(test_directory / "file1.txt")]
+        mock_scanner_class.return_value = mock_scanner
+        unflushed_session.add(Source(
+            id="rows_src", name="Rows", root_path=str(test_directory),
+            include_patterns=json.dumps(["**/*.txt"]), exclude_patterns=json.dumps([]),
+        ))
+        unflushed_session.commit()
+        mock_search_service.wait_for_index_task.side_effect = error
+
+        stats = await IndexingService(unflushed_session, mock_search_service).index_source("rows_src")
+
+        assert stats.failed == 1
+        rows = unflushed_session.query(IndexedFile).filter_by(source_id="rows_src").all()
+        assert len(rows) == 1
+        assert rows[0].status in {"failed", "unconfirmed"}
+
+
+class TestBatchWindowMemory:
+    """Settlement only needs ids and paths, so a settled batch's documents can be freed"""
+
+    @pytest.mark.asyncio
+    @patch('app.services.indexer.FileScanner')
+    async def test_documents_of_older_batches_are_released_and_only_the_failed_file_is_hit(
+        self, mock_scanner_class, db_session, mock_search_service, monkeypatch
+    ):
+        import gc
+        import weakref
+
+        from app.config import settings
+        monkeypatch.setattr(settings, "meilisearch_batch_size", 1)
+        monkeypatch.setattr("app.services.indexer.INDEX_WINDOW", 2)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            names = [f"f{i:02d}.txt" for i in range(25)]
+            for name in names:
+                (root / name).write_text(f"text of {name}")
+            mock_scanner = Mock()
+            mock_scanner.scan.return_value = [str(root / n) for n in names]
+            mock_scanner_class.return_value = mock_scanner
+            db_session.add(Source(
+                id="mem_src", name="Mem", root_path=str(root),
+                include_patterns=json.dumps(["**/*.txt"]), exclude_patterns=json.dumps([]),
+            ))
+            db_session.commit()
+
+            refs = []
+            paths = []
+            released_seen = {}
+
+            # plain functions, not mocks: mocks keep every call argument alive
+            async def submit(docs):
+                refs.append(weakref.ref(docs[0]))
+                paths.append(docs[0].path)
+                if len(refs) == 10:
+                    gc.collect()
+                    released_seen["first"] = refs[0]() is None
+                return {"task_uid": len(refs)}
+
+            async def wait(uid, timeout_ms=30000):
+                if uid == 3:
+                    raise IndexTaskFailedError("Meilisearch indexing task failed: document is too big")
+
+            mock_search_service.index_documents = submit
+            mock_search_service.wait_for_index_task.side_effect = wait
+
+            stats = await IndexingService(db_session, mock_search_service).index_source("mem_src")
+
+            assert released_seen == {"first": True}
+            assert stats.successful == 24
+            assert stats.failed == 1
+            # uid 3 is the third batch submitted, whichever file that was (files come from a set)
+            failed_path = paths[2]
+            failed = db_session.query(IndexedFile).filter_by(source_id="mem_src", status="failed").all()
+            assert [r.path for r in failed] == [failed_path]
+            removed = mock_search_service.delete_documents_confirmed.await_args.args[0]
+            assert removed == [document_id_for_path("mem_src", failed_path)]
