@@ -27,6 +27,10 @@ from .search import INDEX_TASK_WAIT_MS, SearchService
 
 logger = logging.getLogger(__name__)
 
+# Batches submitted but not yet confirmed. Lets Meilisearch batch the adds instead of
+# waiting on each one, and keeps memory bounded to this many batches.
+INDEX_WINDOW = 20
+
 
 def document_id_for_path(source_id: str, file_path: str) -> str:
     path_hash = hashlib.sha256(file_path.encode()).hexdigest()[:12]
@@ -169,6 +173,7 @@ class IndexingService:
 
             # Process current files
             documents_to_index = []
+            pending_batches: list[tuple[str, list[Document]]] = []
             files_processed = 0
 
             for file_path in list(current_files):
@@ -219,7 +224,7 @@ class IndexingService:
                         logger.debug(
                             f"Indexing batch of {len(documents_to_index)} documents to Meilisearch"
                         )
-                        await self._index_batch(source_id, documents_to_index, stats)
+                        await self._submit_batch(source_id, documents_to_index, pending_batches, stats)
                         documents_to_index = []
 
                     # Progress reporting
@@ -253,7 +258,10 @@ class IndexingService:
             # Index remaining documents
             if documents_to_index:
                 logger.debug(f"Indexing final batch of {len(documents_to_index)} documents")
-                await self._index_batch(source_id, documents_to_index, stats)
+                await self._submit_batch(source_id, documents_to_index, pending_batches, stats)
+            # Nothing counts as indexed until every submitted task has finished
+            while pending_batches:
+                await self._settle_oldest_batch(source_id, pending_batches, stats)
 
             # Handle deleted files (in DB but not in current scan)
             deleted_count = await self._handle_deleted_files(
@@ -294,27 +302,53 @@ class IndexingService:
 
         return stats
 
-    async def _index_batch(self, source_id: str, documents: list[Document], stats: IndexingStats) -> None:
-        """Send a batch and wait until Meilisearch has actually indexed it.
+    async def _submit_batch(
+        self,
+        source_id: str,
+        documents: list[Document],
+        pending: list[tuple[str, list[Document]]],
+        stats: IndexingStats,
+    ) -> None:
+        """Queue a batch in Meilisearch without waiting, and settle the oldest one once the window is full.
 
-        The files were already marked success when they were extracted. If the engine
-        rejects the batch, those files go back to failed and their old entries are dropped.
+        The files were already marked success when they were extracted, so a batch the
+        engine rejects is turned back into failures when it is settled.
         """
         try:
-            await self.search_service.index_documents_confirmed(
-                documents, timeout_ms=INDEX_TASK_WAIT_MS
-            )
+            task = await self.search_service.index_documents(documents)
+            task_uid = task.get("task_uid") or task.get("taskUid")
+            if task_uid is None:
+                raise RuntimeError("no task id returned from Meilisearch")
         except Exception as e:
-            logger.warning(f"Meilisearch rejected a batch of {len(documents)} documents: {e}")
-            for document in documents:
-                stats.successful -= 1
-                stats.failed += 1
-                stats.errors.append({"file": document.path, "error": str(e)})
-                self._update_indexed_file(source_id, document.path, status="failed", error=str(e))
-            try:
-                await self.search_service.delete_documents_confirmed([d.id for d in documents])
-            except Exception as delete_error:
-                logger.warning(f"Could not remove stale entries for a rejected batch: {delete_error}")
+            await self._fail_batch(source_id, documents, stats, e)
+            return
+        pending.append((task_uid, documents))
+        while len(pending) > INDEX_WINDOW:
+            await self._settle_oldest_batch(source_id, pending, stats)
+
+    async def _settle_oldest_batch(
+        self, source_id: str, pending: list[tuple[str, list[Document]]], stats: IndexingStats
+    ) -> None:
+        task_uid, documents = pending.pop(0)
+        try:
+            await self.search_service.wait_for_index_task(task_uid, timeout_ms=INDEX_TASK_WAIT_MS)
+        except Exception as e:
+            await self._fail_batch(source_id, documents, stats, e)
+
+    async def _fail_batch(
+        self, source_id: str, documents: list[Document], stats: IndexingStats, error: Exception
+    ) -> None:
+        logger.warning(f"Meilisearch rejected a batch of {len(documents)} documents: {error}")
+        for document in documents:
+            stats.successful -= 1
+            stats.failed += 1
+            stats.errors.append({"file": document.path, "error": str(error)})
+            self._update_indexed_file(source_id, document.path, status="failed", error=str(error))
+        try:
+            # the engine may still hold older copies of these documents, so drop them
+            await self.search_service.delete_documents_confirmed([d.id for d in documents])
+        except Exception as delete_error:
+            logger.warning(f"Could not remove stale entries for a rejected batch: {delete_error}")
 
     def _get_indexed_files_map(self, source_id: str) -> dict[str, IndexedFile]:
         """

@@ -209,15 +209,21 @@ class MeilisearchService:
         """Wait for the queued Meili task to succeed. Raises with the engine's reason if it didn't."""
         task = await self.index_documents(documents)
         task_id = task.get("task_uid") or task.get("taskUid")
-        if task_id is None or self.client is None:
+        if task_id is None:
             raise RuntimeError("index task confirmation unavailable")
-        result = await asyncio.to_thread(self.client.wait_for_task, task_id, timeout_in_ms=timeout_ms)
+        await self.wait_for_index_task(task_id, timeout_ms=timeout_ms)
+        return task
+
+    async def wait_for_index_task(self, task_uid: int, timeout_ms: int = 30000) -> None:
+        """Wait for a document task that was already submitted. Raises with the engine's reason on failure."""
+        if self.client is None:
+            raise RuntimeError("index task confirmation unavailable")
+        result = await asyncio.to_thread(self.client.wait_for_task, task_uid, timeout_in_ms=timeout_ms)
         status = (
             result.get("status") if isinstance(result, dict) else getattr(result, "status", None)
         )
         if status != "succeeded":
             raise RuntimeError(f"Meilisearch indexing task failed: {_engine_error(result)}")
-        return task
 
     async def delete_document(self, document_id: str) -> dict[str, Any]:
         """
