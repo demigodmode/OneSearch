@@ -499,7 +499,7 @@ class IndexingService:
 
         Returns:
             Tuple of (needs_indexing, reason)
-            reason is one of: "new", "modified", None
+            reason is one of: "new", "modified", "unconfirmed", "failed", None
         """
         # Get file stats
         path = Path(file_path)
@@ -529,6 +529,10 @@ class IndexingService:
 
         if indexed_file.size_bytes != size or indexed_mtime != mtime:
             return True, "modified"
+
+        # A rejected batch records size and mtime even though its files are missing from search.
+        if indexed_file.status == "failed":
+            return True, "failed"
 
         # File is unchanged
         return False, None

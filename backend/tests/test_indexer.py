@@ -1589,6 +1589,44 @@ class TestFullRunKeepsFlagOnRejectedBatch:
     """A full run that couldn't index a file in the engine has not finished its job"""
 
     @pytest.mark.asyncio
+    async def test_incremental_scan_retries_only_rejected_files_after_unflagged_full_run(
+        self, db_session, mock_search_service, test_source, tmp_path, monkeypatch
+    ):
+        from app.config import settings
+
+        monkeypatch.setattr(settings, "meilisearch_batch_size", 2)
+        test_source.root_path = str(tmp_path)
+        test_source.include_patterns = json.dumps(["**/*"])
+        db_session.add(AppSetting(key="unsupported_file_policy", value="skip"))
+        db_session.commit()
+        for name in ("a.txt", "b.txt", "c.txt", "ignore.rawish"):
+            (tmp_path / name).write_text(name)
+
+        service = IndexingService(db_session, mock_search_service)
+        mock_search_service.wait_for_index_task.side_effect = [
+            IndexTaskFailedError("disk full"),
+            None,
+        ]
+        stats = await service.index_source(test_source.id, full=True)
+        assert (stats.failed, stats.successful, stats.skipped) == (2, 1, 1)
+        # Processing order varies. The first batch is the one the engine rejected.
+        first_batch = mock_search_service.index_documents.await_args_list[0].args[0]
+        rejected = {doc.path for doc in first_batch}
+
+        mock_search_service.wait_for_index_task.side_effect = None
+        mock_search_service.index_documents.reset_mock()
+        mock_search_service.delete_documents_by_filter_confirmed.reset_mock()
+        stats = await service.index_source(test_source.id)
+
+        mock_search_service.delete_documents_by_filter_confirmed.assert_not_awaited()
+        mock_search_service.index_documents.assert_awaited_once()
+        resent = mock_search_service.index_documents.await_args.args[0]
+        assert {doc.path for doc in resent} == rejected
+        assert (stats.successful, stats.unchanged_files) == (2, 2)
+        rows = db_session.query(IndexedFile).filter_by(source_id=test_source.id).all()
+        assert sorted(row.status for row in rows) == ["skipped", "success", "success", "success"]
+
+    @pytest.mark.asyncio
     @patch('app.services.indexer.FileScanner')
     async def test_flagged_run_with_rejected_batch_keeps_flag_and_next_scan_is_full(
         self, mock_scanner_class, db_session, mock_search_service, tmp_path
