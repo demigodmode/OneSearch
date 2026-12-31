@@ -12,7 +12,7 @@ Deleted files are removed from the search index during the same pass.
 
 ## Incremental indexing
 
-Reindexing is incremental by default. OneSearch tracks each file's path, modified time, size, and status. If a file has not changed, it is skipped.
+Reindexing is incremental by default. OneSearch tracks each file's path, modified time, size, and status. For local sources, the next scan retries files whose indexing failed or could not be confirmed, even if the files have not changed. It skips other unchanged files.
 
 That makes regular indexing cheap after the first scan. A big source might take a while the first time, then finish quickly on later runs.
 
